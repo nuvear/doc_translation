@@ -8,6 +8,7 @@ import {
 } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
 import { invokeLLM } from "./_core/llm";
+import { renderTranslatedPdf } from "./pdfRenderer";
 import type {
   TranscreationAgentId, JobStreamEvent, DocumentMapData, DocumentPage,
   DocumentRegion, TranslationBrief, TranslationUnitData, QAIssueData,
@@ -1237,14 +1238,36 @@ async function runRendererAgent(
     await aguiStepDone(jobId, "renderer-agent", `Rendering page ${p}/${docMap.totalPages}`);
   }
 
-  const renderResult = await mcpToolCall(jobId, "renderer-agent", "render_pdf", { jobId, pages: docMap.totalPages, outputFormat });
-  const outputUrl = renderResult.previewUrl as string || `/preview/${jobId}`;
+  // Emit the mock MCP tool call for protocol demo purposes
+  await mcpToolCall(jobId, "renderer-agent", "render_pdf", { jobId, pages: docMap.totalPages, outputFormat });
+
+  // Real PDF rendering: overlay translated text onto the source PDF and upload to S3
+  let outputUrl = `/preview/${jobId}`;
+  let outputFileKey = `rendered/${jobId}/output.pdf`;
+  try {
+    const db = await getDb();
+    let sourceKey: string | null = null;
+    if (db) {
+      const rows = await db.select({ sourceFileKey: transcreationJobs.sourceFileKey })
+        .from(transcreationJobs).where(eq(transcreationJobs.id, jobId)).limit(1);
+      sourceKey = rows[0]?.sourceFileKey ?? null;
+    }
+    if (sourceKey) {
+      await aguiStep(jobId, "renderer-agent", "Uploading translated PDF to storage");
+      const { key, url } = await renderTranslatedPdf(jobId, sourceKey);
+      outputFileKey = key;
+      outputUrl = url;  // /manus-storage/{key}
+      await aguiStepDone(jobId, "renderer-agent", "PDF uploaded to storage");
+    }
+  } catch (renderErr) {
+    console.error(`[renderer-agent] Real PDF render failed, falling back to preview URL:`, renderErr);
+  }
 
   try {
     const db = await getDb();
     if (db) {
       await db.update(transcreationJobs)
-        .set({ outputFileUrl: outputUrl, outputFileKey: `rendered/${jobId}/output.pdf` })
+        .set({ outputFileUrl: outputUrl, outputFileKey })
         .where(eq(transcreationJobs.id, jobId));
     }
   } catch { /* non-fatal */ }

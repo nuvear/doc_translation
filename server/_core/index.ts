@@ -59,8 +59,8 @@ async function startServer() {
         res.status(400).json({ error: "No file provided" });
         return;
       }
-      const key = `uploads/${nanoid(16)}_${file.originalname}`;
-      const { url } = await storagePut(key, file.buffer, file.mimetype);
+      const baseKey = `uploads/${nanoid(16)}_${file.originalname}`;
+      const { key, url } = await storagePut(baseKey, file.buffer, file.mimetype);
       res.json({ key, url, fileName: file.originalname, mimeType: file.mimetype, size: file.size });
     } catch (err) {
       console.error("Upload error:", err);
