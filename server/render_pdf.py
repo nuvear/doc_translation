@@ -67,7 +67,12 @@ def find_font_file(name: str) -> str | None:
 
 def get_font(bold: bool, is_japanese: bool) -> tuple:
     """
-    Return (fitz.Font, font_path_or_None) for the given style.
+    Return (fitz.Font, font_path_or_None, registered_fontname_or_None) for the given style.
+
+    For CJK fonts, PyMuPDF requires passing BOTH fontname (a short custom alias) AND
+    fontfile to insert_text(). Using fontfile= alone silently falls back to single-byte
+    glyph lookup and produces garbled output for multi-byte Unicode characters.
+
     Uses cache to avoid repeated disk reads.
     """
     cache_key = f"{'jp' if is_japanese else 'latin'}_{'bold' if bold else 'regular'}"
@@ -75,21 +80,31 @@ def get_font(bold: bool, is_japanese: bool) -> tuple:
         return _font_cache[cache_key]
 
     font_path = None
+    registered_name = None
     if is_japanese:
-        for name in ["NotoSansCJK-Regular.ttc", "NotoSansCJK-Bold.ttc",
-                     "NotoSansCJKjp-Regular.otf", "NotoSansCJKjp-Bold.otf"]:
+        # Prefer Regular for normal weight; Bold variant for bold
+        candidates = (
+            ["NotoSansCJK-Bold.ttc", "NotoSansCJKjp-Bold.otf"]
+            if bold else
+            ["NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf"]
+        )
+        for name in candidates:
             font_path = find_font_file(name)
             if font_path:
                 break
         if not font_path:
+            # Fallback: any CJK font available
             for d in ["/usr/share/fonts/opentype/noto"]:
                 if os.path.isdir(d):
-                    for f in os.listdir(d):
+                    for f in sorted(os.listdir(d)):
                         if "CJK" in f and f.endswith((".ttc", ".otf")):
                             font_path = os.path.join(d, f)
                             break
+        if font_path:
+            # Short alias used as fontname= in insert_text() alongside fontfile=
+            registered_name = "notojpb" if bold else "notojp"
     else:
-        # Latin / French
+        # Latin / French / other non-CJK
         search_names = (
             ["NotoSans-Bold.ttf", "NotoSans-SemiBold.ttf", "LiberationSans-Bold.ttf"]
             if bold else
@@ -104,7 +119,7 @@ def get_font(bold: bool, is_japanese: bool) -> tuple:
     if font_path:
         try:
             font = fitz.Font(fontfile=font_path)
-            result = (font, font_path)
+            result = (font, font_path, registered_name)
             _font_cache[cache_key] = result
             return result
         except Exception as e:
@@ -112,7 +127,7 @@ def get_font(bold: bool, is_japanese: bool) -> tuple:
 
     # Fallback to built-in Helvetica
     font = fitz.Font("helv")
-    result = (font, None)
+    result = (font, None, None)
     _font_cache[cache_key] = result
     return result
 
@@ -377,7 +392,7 @@ def render_translated_pdf(
             font_size = max(min(font_size, 72.0), 4.0)
             is_bold = bool(unit.get("bold", False))
 
-            font, font_path = get_font(is_bold, is_japanese)
+            font, font_path, registered_name = get_font(is_bold, is_japanese)
 
             rect_width = x1 - x0
             rect_height = y1 - y0
@@ -422,7 +437,21 @@ def render_translated_pdf(
                 text_x = max(text_x, x0)
 
                 try:
-                    if font_path:
+                    if font_path and registered_name:
+                        # CJK fonts: MUST pass both fontname (short alias) AND fontfile.
+                        # Using fontfile= alone causes single-byte glyph lookup and
+                        # produces garbled output for multi-byte Unicode characters.
+                        page.insert_text(
+                            fitz.Point(text_x, current_y),
+                            line,
+                            fontname=registered_name,
+                            fontfile=font_path,
+                            fontsize=font_size,
+                            color=(text_r, text_g, text_b),
+                            overlay=True,
+                        )
+                    elif font_path:
+                        # Latin fonts: fontfile= alone works correctly
                         page.insert_text(
                             fitz.Point(text_x, current_y),
                             line,
