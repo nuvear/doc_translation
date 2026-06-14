@@ -92,3 +92,46 @@
 - [x] Vitest: branch decision logic unit tests
 - [x] Vitest: human-in-the-loop pause/resume state tests
 - [x] Final screenshot and checkpoint
+
+## Document Transcreation System
+
+### Phase 1: Architecture & Database
+- [ ] Extend drizzle/schema.ts with transcreation tables (jobs, document_maps, translation_units, qa_issues, job_events, job_spans)
+- [ ] Generate and apply Drizzle migration SQL
+
+### Phase 2: Backend Agent Engine
+- [ ] Write shared/transcreationTypes.ts (all types, AGENT_META, BRANCH_META, MCP tool types)
+- [ ] Write server/transcreationEngine.ts (SSEManager, 7 agents, MCP tool layer, dynamic workflow)
+- [ ] Write server/transcreationDb.ts (query helpers)
+
+### Phase 3: tRPC Router & File Upload
+- [ ] Add /api/upload multipart endpoint (S3 storage)
+- [ ] Add transcreation router procedures (startJob, cancelJob, resolveHumanInput, getJob, getJobEvents, getJobSpans, getJobTranslationUnits, getJobQAIssues)
+- [ ] Register /api/sse/transcreation SSE route
+
+### Phase 4: Frontend Hooks & Design System
+- [ ] Update index.css with transcreation design tokens
+- [ ] Write useJobStream.ts (SSE hook)
+- [ ] Write useJobState.ts (state derivation hook)
+
+### Phase 5: Frontend — Upload & Dashboard
+- [ ] Write Upload.tsx (drag-and-drop, language pair, tone/style/audience/domain)
+- [ ] Write AgentMeshPanel (7 agents, heartbeat, pipeline graph)
+- [ ] Write JobProgressPanel (page-level progress, branch indicator)
+- [ ] Write EventTimeline (color-coded protocol events, JSON inspector)
+- [ ] Write JobDashboard.tsx (main job view)
+
+### Phase 6: Frontend — Review, OTel & Download
+- [ ] Write BilingualReviewPanel (side-by-side segment editor)
+- [ ] Write QAIssuePanel (severity badges, fix suggestions)
+- [ ] Write A2UISurfacePanel (dynamic surfaces)
+- [ ] Write OtelPanel (trace waterfall, metrics, logs)
+- [ ] Write JobReview.tsx (review + download page)
+- [ ] Update App.tsx with all routes
+
+### Phase 7: Tests, Polish & Checkpoint
+- [ ] Write server/transcreationEngine.test.ts (30+ tests)
+- [ ] Run pnpm test — all pass
+- [ ] Final TypeScript check — 0 errors
+- [ ] Screenshot verification
+- [ ] webdev_save_checkpoint

@@ -7,6 +7,9 @@ import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
 import { sseManager } from "../agentEngine";
+import { transcreationSSEManager } from "../transcreationEngine";
+import multer from "multer";
+import { storagePut } from "../storage";
 import { nanoid } from "nanoid";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -38,6 +41,32 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
+
+  // SSE endpoint for transcreation jobs
+  app.get("/api/sse/transcreation", (req, res) => {
+    const clientId = nanoid();
+    const jobId = typeof req.query.jobId === "string" ? req.query.jobId : undefined;
+    transcreationSSEManager.addClient(clientId, res, jobId);
+    req.on("close", () => transcreationSSEManager.removeClient(clientId));
+  });
+
+  // File upload endpoint for transcreation
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+  app.post("/api/upload", upload.single("file"), async (req: express.Request & { file?: Express.Multer.File }, res) => {
+    try {
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: "No file provided" });
+        return;
+      }
+      const key = `uploads/${nanoid(16)}_${file.originalname}`;
+      const { url } = await storagePut(key, file.buffer, file.mimetype);
+      res.json({ key, url, fileName: file.originalname, mimeType: file.mimetype, size: file.size });
+    } catch (err) {
+      console.error("Upload error:", err);
+      res.status(500).json({ error: "Upload failed" });
+    }
+  });
 
   // SSE endpoint for AG-UI event streaming
   app.get("/api/sse/stream", (req, res) => {
