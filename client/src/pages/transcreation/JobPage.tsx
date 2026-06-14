@@ -243,11 +243,12 @@ export default function JobPage() {
     }
   }, [jobId, reset]);
 
-  // Replay persisted events into state once loaded
-  const hydratedRef = useRef(false);
+  // Replay persisted events into state once loaded.
+  // Track which jobId we have already hydrated to avoid double-replay on re-renders.
+  const hydratedJobRef = useRef<string | null>(null);
   useEffect(() => {
-    if (historicEvents && historicEvents.length > 0 && !hydratedRef.current) {
-      hydratedRef.current = true;
+    if (historicEvents && historicEvents.length > 0 && hydratedJobRef.current !== jobId) {
+      hydratedJobRef.current = jobId ?? null;
       for (const ev of historicEvents) {
         handleEvent({
           protocol: ev.protocol as "A2A" | "AG-UI" | "A2UI" | "OTel" | "MCP",
@@ -259,7 +260,7 @@ export default function JobPage() {
         });
       }
     }
-  }, [historicEvents, handleEvent]);
+  }, [historicEvents, handleEvent, jobId]);
 
   useJobStream(jobId ?? null, (event) => {
     handleEvent(event);

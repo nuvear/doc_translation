@@ -159,31 +159,72 @@ export function useJobState(jobId: string | null) {
             if (agentId && next.agents[agentId]) {
               next.agents = {
                 ...next.agents,
-                [agentId]: { ...next.agents[agentId], status: "working", startedAt: Date.now() },
+                [agentId]: { ...next.agents[agentId], status: "working", startedAt: event.timestamp ?? Date.now() },
               };
               next.currentAgentId = agentId;
             }
+          } else if (event.eventType === "TaskStatusUpdate") {
+            // Primary event the engine emits for agent progress
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            const taskStatus = event.payload?.status as string;
+            const currentStep = event.payload?.currentStep as string ?? "";
+            if (agentId && next.agents[agentId]) {
+              if (taskStatus === "working") {
+                next.agents = {
+                  ...next.agents,
+                  [agentId]: {
+                    ...next.agents[agentId],
+                    status: "working",
+                    currentStep,
+                    startedAt: next.agents[agentId].startedAt ?? (event.timestamp ?? Date.now()),
+                  },
+                };
+                next.currentAgentId = agentId;
+              } else if (taskStatus === "completed") {
+                const startedAt = next.agents[agentId].startedAt ?? (event.timestamp ?? Date.now());
+                next.agents = {
+                  ...next.agents,
+                  [agentId]: {
+                    ...next.agents[agentId],
+                    status: "completed",
+                    progress: 100,
+                    currentStep,
+                    latencyMs: (event.timestamp ?? Date.now()) - startedAt,
+                  },
+                };
+              } else if (taskStatus === "failed") {
+                next.agents = {
+                  ...next.agents,
+                  [agentId]: { ...next.agents[agentId], status: "failed", currentStep },
+                };
+                next.errorMessage = (event.payload?.error as string) ?? "Agent failed";
+              }
+            }
+          } else if (event.eventType === "JobStatusUpdate") {
+            // Primary event the engine emits for job-level status transitions
+            const jobStatus = event.payload?.status as JobStatus;
+            if (jobStatus) {
+              next.status = jobStatus;
+              if (jobStatus === "COMPLETED") {
+                next.outputArtifact = (event.payload?.outputKey as string) ?? null;
+              } else if (jobStatus === "FAILED") {
+                next.errorMessage = (event.payload?.error as string) ?? "Job failed";
+              }
+            }
           } else if (event.eventType === "TaskCompleted") {
+            // Legacy / compatibility
             const agentId = event.payload?.agentId as TranscreationAgentId;
             if (agentId && next.agents[agentId]) {
               const startedAt = next.agents[agentId].startedAt ?? Date.now();
               next.agents = {
                 ...next.agents,
-                [agentId]: {
-                  ...next.agents[agentId],
-                  status: "completed",
-                  progress: 100,
-                  latencyMs: Date.now() - startedAt,
-                },
+                [agentId]: { ...next.agents[agentId], status: "completed", progress: 100, latencyMs: Date.now() - startedAt },
               };
             }
           } else if (event.eventType === "TaskFailed") {
             const agentId = event.payload?.agentId as TranscreationAgentId;
             if (agentId && next.agents[agentId]) {
-              next.agents = {
-                ...next.agents,
-                [agentId]: { ...next.agents[agentId], status: "failed" },
-              };
+              next.agents = { ...next.agents, [agentId]: { ...next.agents[agentId], status: "failed" } };
               next.errorMessage = (event.payload?.error as string) ?? "Agent failed";
             }
           } else if (event.eventType === "RunCompleted") {
@@ -319,6 +360,21 @@ export function useJobState(jobId: string | null) {
               newStalled.delete(agentId);
               next.stalledAgents = newStalled;
             }
+          } else if (event.eventType === "RunFinished") {
+            // AG-UI terminal event — marks job as COMPLETED if not already set by JobStatusUpdate
+            if (next.status !== "COMPLETED" && next.status !== "FAILED" && next.status !== "CANCELLED") {
+              next.status = "COMPLETED";
+            }
+          } else if (event.eventType === "RunError") {
+            next.status = "FAILED";
+            next.errorMessage = (event.payload?.message as string) ?? "Pipeline error";
+          } else if (event.eventType === "StateDelta") {
+            // StateDelta carries incremental job-level metrics
+            const delta = event.payload as Record<string, unknown>;
+            if (delta?.pageCount) next.metrics = { ...next.metrics, pageCount: delta.pageCount as number };
+            if (delta?.regionCount) next.metrics = { ...next.metrics, regionCount: delta.regionCount as number };
+            if (delta?.totalTokens) next.metrics = { ...next.metrics, totalTokens: delta.totalTokens as number };
+            if (delta?.totalLatencyMs) next.metrics = { ...next.metrics, totalLatencyMs: delta.totalLatencyMs as number };
           } else if (event.eventType === "CheckpointSaved") {
             // No state change needed, just logged in events
           }
