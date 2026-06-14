@@ -1,15 +1,19 @@
 import type { A2UISurface, A2UIComponent } from "../../../shared/agentTypes";
 
 const AGENT_LABELS: Record<string, string> = {
-  "planner-agent": "Planner Agent",
-  "research-agent": "Research Agent",
-  "writer-agent": "Writer Agent",
+  "planner-agent":    "Planner Agent",
+  "research-agent":   "Research Agent",
+  "writer-agent":     "Writer Agent",
+  "verifier-agent":   "Verifier Agent",
+  "compliance-agent": "Compliance Agent",
 };
 
 const AGENT_COLORS: Record<string, { border: string; header: string; dot: string }> = {
-  "planner-agent":  { border: "border-violet-500/30", header: "bg-violet-500/10", dot: "bg-violet-400" },
-  "research-agent": { border: "border-cyan-500/30",   header: "bg-cyan-500/10",   dot: "bg-cyan-400" },
-  "writer-agent":   { border: "border-amber-500/30",  header: "bg-amber-500/10",  dot: "bg-amber-400" },
+  "planner-agent":    { border: "border-violet-500/30",  header: "bg-violet-500/10",  dot: "bg-violet-400"  },
+  "research-agent":   { border: "border-cyan-500/30",    header: "bg-cyan-500/10",    dot: "bg-cyan-400"    },
+  "writer-agent":     { border: "border-amber-500/30",   header: "bg-amber-500/10",   dot: "bg-amber-400"   },
+  "verifier-agent":   { border: "border-emerald-500/30", header: "bg-emerald-500/10", dot: "bg-emerald-400" },
+  "compliance-agent": { border: "border-red-500/30",     header: "bg-red-500/10",     dot: "bg-red-400"     },
 };
 
 function A2UIComponentRenderer({ component }: { component: A2UIComponent }) {

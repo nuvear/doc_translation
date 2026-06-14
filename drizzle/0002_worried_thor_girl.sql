@@ -1,0 +1,1 @@
+ALTER TABLE `agent_tasks` MODIFY COLUMN `agentId` enum('planner-agent','research-agent','writer-agent','verifier-agent','compliance-agent') NOT NULL;

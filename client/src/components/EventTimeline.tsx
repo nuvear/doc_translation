@@ -9,9 +9,11 @@ const PROTOCOL_STYLE: Record<Protocol, { bg: string; border: string; text: strin
 };
 
 const AGENT_COLORS: Record<string, string> = {
-  "planner-agent":  "text-violet-400",
-  "research-agent": "text-cyan-400",
-  "writer-agent":   "text-amber-400",
+  "planner-agent":    "text-violet-400",
+  "research-agent":   "text-cyan-400",
+  "writer-agent":     "text-amber-400",
+  "verifier-agent":   "text-emerald-400",
+  "compliance-agent": "text-red-400",
 };
 
 interface JsonInspectorProps {

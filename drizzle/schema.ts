@@ -43,7 +43,7 @@ export type AgentRun = typeof agentRuns.$inferSelect;
 export const agentTasks = mysqlTable("agent_tasks", {
   id: varchar("id", { length: 64 }).primaryKey(),
   runId: varchar("runId", { length: 64 }).notNull(),
-  agentId: mysqlEnum("agentId", ["planner-agent", "research-agent", "writer-agent"]).notNull(),
+  agentId: mysqlEnum("agentId", ["planner-agent", "research-agent", "writer-agent", "verifier-agent", "compliance-agent"]).notNull(),
   status: mysqlEnum("status", ["submitted", "working", "completed", "failed", "cancelled"]).notNull().default("submitted"),
   currentStep: text("currentStep"),
   startedAt: timestamp("startedAt").defaultNow().notNull(),

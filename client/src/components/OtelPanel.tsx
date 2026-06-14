@@ -23,15 +23,19 @@ interface MetricData {
 }
 
 const AGENT_COLORS: Record<string, { bar: string; text: string; bg: string }> = {
-  "planner-agent":  { bar: "bg-violet-400", text: "text-violet-400", bg: "bg-violet-500/10" },
-  "research-agent": { bar: "bg-cyan-400",   text: "text-cyan-400",   bg: "bg-cyan-500/10" },
-  "writer-agent":   { bar: "bg-amber-400",  text: "text-amber-400",  bg: "bg-amber-500/10" },
+  "planner-agent":    { bar: "bg-violet-400",  text: "text-violet-400",  bg: "bg-violet-500/10"  },
+  "research-agent":   { bar: "bg-cyan-400",    text: "text-cyan-400",    bg: "bg-cyan-500/10"    },
+  "writer-agent":     { bar: "bg-amber-400",   text: "text-amber-400",   bg: "bg-amber-500/10"   },
+  "verifier-agent":   { bar: "bg-emerald-400", text: "text-emerald-400", bg: "bg-emerald-500/10" },
+  "compliance-agent": { bar: "bg-red-400",     text: "text-red-400",     bg: "bg-red-500/10"     },
 };
 
 const AGENT_LABELS: Record<string, string> = {
-  "planner-agent": "Planner",
-  "research-agent": "Research",
-  "writer-agent": "Writer",
+  "planner-agent":    "Planner",
+  "research-agent":   "Research",
+  "writer-agent":     "Writer",
+  "verifier-agent":   "Verifier",
+  "compliance-agent": "Compliance",
 };
 
 function SpanRow({ span, minTime, totalDuration }: { span: SpanData; minTime: number; totalDuration: number }) {

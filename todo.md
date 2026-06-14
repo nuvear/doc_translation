@@ -49,3 +49,46 @@
 - [x] Vitest: A2UI message structure tests
 - [x] Final screenshot verification
 - [x] Checkpoint and delivery
+
+## Dynamic Workflow Enhancement
+
+### Phase 1: Architecture
+- [x] Read reference document and define dynamic workflow architecture
+- [x] Plan branch paths: simple-answer, needs-research, low-confidence, needs-approval, risky-output
+- [x] Define new agent roles: Verifier Agent, Compliance Agent
+- [x] Define new A2A event types: BranchDecision, WorkflowMutation, HumanInputRequired, HumanInputReceived, LoopIteration
+
+### Phase 2: Backend — Dynamic Planner & New Agents
+- [x] Planner branch-decision engine: classify goal at runtime into one of 5 paths
+- [x] Add Verifier Agent: checks research confidence, triggers loop-back if low
+- [x] Add Compliance Agent: scans Writer output for risk, triggers retry if flagged
+- [x] Human-in-the-loop: pause run on HumanInputRequired, resume on tRPC humanInput mutation
+- [x] MCP-style tool call simulation: Planner calls web_search and vector_search tools before deciding
+- [x] Emit BranchDecision A2A events with chosen path and reasoning
+- [x] Emit WorkflowMutation A2A events when graph shape changes at runtime
+- [x] Loop/retry counter in run state
+
+### Phase 3: AG-UI & A2UI Updates
+- [x] AG-UI: emit BranchDecision custom event with branch name and confidence score
+- [x] AG-UI: emit HumanInputRequired event that pauses the stream
+- [x] A2UI: render dynamic workflow graph surface showing live node/edge state
+- [x] A2UI: render approval form surface on human-in-the-loop pause
+- [x] A2UI: update graph surface when new agents are added at runtime
+
+### Phase 4: OTel Updates
+- [x] Add branch_decision attribute to Planner root span
+- [x] Add loop_iteration counter to Verifier and Writer spans
+- [x] Add retry_reason attribute on re-triggered spans
+- [x] Show variable-path trace in waterfall (different spans per run)
+
+### Phase 5: Frontend
+- [x] Dynamic workflow graph panel: nodes = agents, edges = A2A calls, highlighted active node
+- [x] Branch decision badge on Planner card showing chosen path
+- [x] Approval widget rendered from A2UI surface (approve/reject buttons)
+- [x] Loop/retry badge on agent cards showing iteration count
+- [x] Workflow path selector in Demo Controls: let user force a specific branch for demo purposes
+
+### Phase 6: Testing & Delivery
+- [x] Vitest: branch decision logic unit tests
+- [x] Vitest: human-in-the-loop pause/resume state tests
+- [x] Final screenshot and checkpoint

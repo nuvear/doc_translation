@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback } from "react";
 import { trpc } from "@/lib/trpc";
 import { useAgentStream } from "@/hooks/useAgentStream";
 import { useAgentState } from "@/hooks/useAgentState";
@@ -9,7 +9,7 @@ import A2UISurfacePanel from "@/components/A2UISurfacePanel";
 import OtelPanel from "@/components/OtelPanel";
 import DemoControls from "@/components/DemoControls";
 import ProtocolSwitcher from "@/components/ProtocolSwitcher";
-import type { StreamEvent } from "../../../shared/agentTypes";
+import type { StreamEvent, BranchPath } from "../../../shared/agentTypes";
 
 export default function Dashboard() {
   const { state, processEvent, reset } = useAgentState();
@@ -28,7 +28,7 @@ export default function Dashboard() {
 
   const startRunMutation = trpc.agent.startRun.useMutation({
     onSuccess: (data) => {
-      toast.success(`Run started: ${data.runId}`, { description: "Planner → Research → Writer pipeline initiated" });
+      toast.success(`Run started: ${data.runId}`, { description: "Dynamic workflow — branch selected by Planner" });
     },
     onError: (err) => {
       toast.error("Failed to start run", { description: err.message });
@@ -40,10 +40,10 @@ export default function Dashboard() {
     onError: (err) => toast.error("Cancel failed", { description: err.message }),
   });
 
-  const handleStartRun = useCallback((goal: string) => {
+  const handleStartRun = useCallback((goal: string, forceBranch?: BranchPath) => {
     reset();
     setAllEvents([]);
-    startRunMutation.mutate({ userGoal: goal });
+    startRunMutation.mutate({ userGoal: goal, forceBranch });
   }, [reset, startRunMutation]);
 
   const handleCancelRun = useCallback(() => {
@@ -65,7 +65,7 @@ export default function Dashboard() {
             </div>
             <div>
               <h1 className="text-sm font-semibold text-foreground leading-none">Agent Protocol Demo</h1>
-              <p className="text-xs text-muted-foreground mt-0.5">A2A · AG-UI · A2UI · OTel</p>
+              <p className="text-xs text-muted-foreground mt-0.5">A2A · AG-UI · A2UI · OTel — Dynamic Workflow</p>
             </div>
           </div>
 
@@ -91,7 +91,12 @@ export default function Dashboard() {
         />
 
         {/* Agent Mesh Panel — always visible */}
-        <AgentMeshPanel agents={state.agents} run={state.run} pipelineStage={state.pipelineStage} />
+        <AgentMeshPanel
+          agents={state.agents}
+          run={state.run}
+          pipelineStage={state.pipelineStage}
+          workflowGraph={state.workflowGraph}
+        />
 
         {/* Tab selector */}
         <div className="flex items-center gap-1 p-1 bg-card/60 border border-border/60 rounded-lg w-fit">

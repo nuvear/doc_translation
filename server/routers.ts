@@ -3,9 +3,10 @@ import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
-import { startAgentPipeline, cancelRun, AGENT_CARDS, sseManager } from "./agentEngine";
+import { startAgentPipeline, cancelRun, resolveHumanInput, AGENT_CARDS, sseManager } from "./agentEngine";
 import { getRecentRuns, getRunById, getTasksByRunId, getEventsByRunId, getSpansByRunId } from "./db";
-import { nanoid } from "nanoid";
+
+const branchPathSchema = z.enum(["simple_answer", "needs_research", "low_confidence", "needs_approval", "risky_output"]);
 
 export const appRouter = router({
   system: systemRouter,
@@ -24,11 +25,14 @@ export const appRouter = router({
       return Object.values(AGENT_CARDS);
     }),
 
-    // Start a new multi-agent pipeline run
+    // Start a new multi-agent pipeline run with optional forced branch
     startRun: publicProcedure
-      .input(z.object({ userGoal: z.string().min(1).max(500) }))
+      .input(z.object({
+        userGoal: z.string().min(1).max(500),
+        forceBranch: branchPathSchema.optional(),
+      }))
       .mutation(async ({ input }) => {
-        const runId = await startAgentPipeline(input.userGoal);
+        const runId = await startAgentPipeline(input.userGoal, input.forceBranch);
         return { runId };
       }),
 
@@ -37,6 +41,18 @@ export const appRouter = router({
       .input(z.object({ runId: z.string() }))
       .mutation(({ input }) => {
         cancelRun(input.runId);
+        return { success: true };
+      }),
+
+    // Resolve human-in-the-loop gate (approve or reject)
+    resolveHumanInput: publicProcedure
+      .input(z.object({
+        runId: z.string(),
+        approved: z.boolean(),
+        note: z.string().optional(),
+      }))
+      .mutation(({ input }) => {
+        resolveHumanInput(input.runId, input.approved, input.note);
         return { success: true };
       }),
 
