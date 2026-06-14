@@ -12,6 +12,11 @@ import {
   Clock, Wifi, WifiOff, FileText, BarChart3
 } from "lucide-react";
 import type { TranscreationAgentId } from "../../../../shared/transcreationTypes";
+import TranscreationEventTimeline from "@/components/transcreation/TranscreationEventTimeline";
+import TranscreationA2UIPanel from "@/components/transcreation/TranscreationA2UIPanel";
+import JobProgressPanel from "@/components/transcreation/JobProgressPanel";
+import type { TimelineEvent } from "@/components/transcreation/TranscreationEventTimeline";
+import type { A2UISurface as A2UISurfaceType } from "@/components/transcreation/TranscreationA2UIPanel";
 
 const AGENT_META: Record<TranscreationAgentId, { label: string; icon: React.ElementType; color: string; ringColor: string }> = {
   "orchestrator": { label: "Orchestrator", icon: Cpu, color: "text-violet-400", ringColor: "ring-violet-500" },
@@ -343,25 +348,35 @@ export default function JobPage() {
               </div>
             )}
             {activeTab === "events" && (
-              <div className="divide-y divide-white/5">
-                {state.events.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">Waiting for events…</div>
-                ) : (
-                  [...state.events].reverse().map((event, i) => (
-                    <EventRow key={i} event={event} />
-                  ))
-                )}
+              <div className="p-3 h-full">
+                <TranscreationEventTimeline
+                  events={state.events.map((e, i): TimelineEvent => ({
+                    id: `${e.eventType}-${i}`,
+                    type: e.eventType,
+                    protocol: (e.protocol as TimelineEvent["protocol"]) ?? "A2A",
+                    agentId: e.agentId ?? null,
+                    timestamp: e.timestamp ?? Date.now(),
+                    payload: e as unknown as Record<string, unknown>,
+                  }))}
+                  autoScroll
+                />
               </div>
             )}
             {activeTab === "surfaces" && (
-              <div className="p-3 space-y-3">
-                {state.surfaces.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">No A2UI surfaces yet</div>
-                ) : (
-                  state.surfaces.map((surface) => (
-                    <A2UISurfaceCard key={surface.surfaceId} surface={surface} />
-                  ))
-                )}
+              <div className="p-3">
+                <TranscreationA2UIPanel
+                  surfaces={state.surfaces.map((s): A2UISurfaceType => ({
+                    surfaceId: s.surfaceId,
+                    title: s.title ?? s.surfaceId,
+                    agentId: s.agentId ?? "orchestrator",
+                    components: (s.components ?? []).map((c: Record<string, unknown>, ci: number) => ({
+                      id: `${s.surfaceId}-c${ci}`,
+                      type: (c["type"] as A2UISurfaceType["components"][0]["type"]) ?? "text",
+                      props: (c["props"] as Record<string, unknown>) ?? c,
+                    })),
+                    dataModel: s.dataModel as Record<string, unknown> | undefined,
+                  }))}
+                />
               </div>
             )}
           </div>
@@ -409,6 +424,21 @@ export default function JobPage() {
               })}
             </div>
           </div>
+
+          {/* Job Progress Panel */}
+          <JobProgressPanel
+            status={state.status.toLowerCase()}
+            progress={{
+              totalPages: state.metrics.pageCount ?? 0,
+              processedPages: Math.min(state.metrics.pageCount ?? 0, state.metrics.overflowCount ?? 0),
+              totalRegions: state.metrics.regionCount ?? 0,
+              processedRegions: state.metrics.regionCount ?? 0,
+              totalSegments: state.metrics.regionCount ?? 0,
+              translatedSegments: state.metrics.retryCount ?? 0,
+              currentBranch: state.branch ?? null,
+              elapsedMs: state.metrics.totalLatencyMs ?? undefined,
+            }}
+          />
 
           {/* Metrics grid */}
           <div className="grid grid-cols-4 gap-3">

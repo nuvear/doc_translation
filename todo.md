@@ -96,42 +96,42 @@
 ## Document Transcreation System
 
 ### Phase 1: Architecture & Database
-- [ ] Extend drizzle/schema.ts with transcreation tables (jobs, document_maps, translation_units, qa_issues, job_events, job_spans)
-- [ ] Generate and apply Drizzle migration SQL
+- [x] Extend drizzle/schema.ts with transcreation tables (jobs, document_maps, translation_units, qa_issues, job_events, job_spans)
+- [x] Generate and apply Drizzle migration SQL
 
 ### Phase 2: Backend Agent Engine
-- [ ] Write shared/transcreationTypes.ts (all types, AGENT_META, BRANCH_META, MCP tool types)
-- [ ] Write server/transcreationEngine.ts (SSEManager, 7 agents, MCP tool layer, dynamic workflow)
-- [ ] Write server/transcreationDb.ts (query helpers)
+- [x] Write shared/transcreationTypes.ts (all types, AGENT_META, BRANCH_META, MCP tool types)
+- [x] Write server/transcreationEngine.ts (SSEManager, 7 agents, MCP tool layer, dynamic workflow)
+- [x] Write server/transcreationDb.ts (query helpers)
 
 ### Phase 3: tRPC Router & File Upload
-- [ ] Add /api/upload multipart endpoint (S3 storage)
-- [ ] Add transcreation router procedures (startJob, cancelJob, resolveHumanInput, getJob, getJobEvents, getJobSpans, getJobTranslationUnits, getJobQAIssues)
-- [ ] Register /api/sse/transcreation SSE route
+- [x] Add /api/upload multipart endpoint (S3 storage)
+- [x] Add transcreation router procedures (startJob, cancelJob, resolveHumanInput, getJob, getJobEvents, getJobSpans, getJobTranslationUnits, getJobQAIssues)
+- [x] Register /api/sse/transcreation SSE route
 
 ### Phase 4: Frontend Hooks & Design System
-- [ ] Update index.css with transcreation design tokens
-- [ ] Write useJobStream.ts (SSE hook)
-- [ ] Write useJobState.ts (state derivation hook)
+- [x] Update index.css with transcreation design tokens
+- [x] Write useJobStream.ts (SSE hook)
+- [x] Write useJobState.ts (state derivation hook)
 
 ### Phase 5: Frontend — Upload & Dashboard
-- [ ] Write Upload.tsx (drag-and-drop, language pair, tone/style/audience/domain)
-- [ ] Write AgentMeshPanel (7 agents, heartbeat, pipeline graph)
-- [ ] Write JobProgressPanel (page-level progress, branch indicator)
-- [ ] Write EventTimeline (color-coded protocol events, JSON inspector)
-- [ ] Write JobDashboard.tsx (main job view)
+- [x] Write Upload.tsx (drag-and-drop, language pair, tone/style/audience/domain)
+- [x] Write AgentMeshPanel (7 agents, heartbeat, pipeline graph)
+- [x] Write JobProgressPanel (page-level progress, branch indicator)
+- [x] Write EventTimeline (color-coded protocol events, JSON inspector)
+- [x] Write JobDashboard.tsx (main job view)
 
 ### Phase 6: Frontend — Review, OTel & Download
-- [ ] Write BilingualReviewPanel (side-by-side segment editor)
-- [ ] Write QAIssuePanel (severity badges, fix suggestions)
-- [ ] Write A2UISurfacePanel (dynamic surfaces)
-- [ ] Write OtelPanel (trace waterfall, metrics, logs)
-- [ ] Write JobReview.tsx (review + download page)
-- [ ] Update App.tsx with all routes
+- [x] Write BilingualReviewPanel (side-by-side segment editor)
+- [x] Write QAIssuePanel (severity badges, fix suggestions)
+- [x] Write A2UISurfacePanel (dynamic surfaces)
+- [x] Write OtelPanel (trace waterfall, metrics, logs)
+- [x] Write JobReview.tsx (review + download page)
+- [x] Update App.tsx with all routes
 
 ### Phase 7: Tests, Polish & Checkpoint
-- [ ] Write server/transcreationEngine.test.ts (30+ tests)
-- [ ] Run pnpm test — all pass
-- [ ] Final TypeScript check — 0 errors
-- [ ] Screenshot verification
-- [ ] webdev_save_checkpoint
+- [x] Write server/transcreationEngine.test.ts (30+ tests)
+- [x] Run pnpm test — all pass
+- [x] Final TypeScript check — 0 errors
+- [x] Screenshot verification
+- [x] webdev_save_checkpoint
