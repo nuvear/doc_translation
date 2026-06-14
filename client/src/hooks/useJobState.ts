@@ -4,6 +4,8 @@ import type {
   TranscreationAgentId,
   JobStatus,
   QASeverity,
+  RecoveryEvent,
+  AgentHeartbeat,
 } from "../../../shared/transcreationTypes";
 
 export interface AgentState {
@@ -70,6 +72,11 @@ export interface JobStateSnapshot {
   humanGatePending: boolean;
   outputArtifact: string | null;
   errorMessage: string | null;
+  // Self-healing state
+  recoveryHistory: RecoveryEvent[];
+  agentHeartbeats: Partial<Record<TranscreationAgentId, AgentHeartbeat>>;
+  stalledAgents: Set<TranscreationAgentId>;
+  recoveryBanners: Partial<Record<TranscreationAgentId, { action: string; attempt: number; reason: string }>>;
 }
 
 const AGENT_IDS: TranscreationAgentId[] = [
@@ -124,6 +131,10 @@ function makeInitialState(jobId: string | null): JobStateSnapshot {
     humanGatePending: false,
     outputArtifact: null,
     errorMessage: null,
+    recoveryHistory: [],
+    agentHeartbeats: {},
+    stalledAgents: new Set<TranscreationAgentId>(),
+    recoveryBanners: {},
   };
 }
 
@@ -225,6 +236,91 @@ export function useJobState(jobId: string | null) {
             next.humanGatePending = true;
           } else if (event.eventType === "HumanInputReceived") {
             next.humanGatePending = false;
+          } else if (event.eventType === "AgentHeartbeat") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              const hb: AgentHeartbeat = {
+                jobId: event.jobId,
+                agentId,
+                step: event.payload?.step as string ?? "",
+                progressPct: event.payload?.progressPct as number ?? 0,
+                message: event.payload?.message as string ?? "",
+                timestampMs: (event.payload?.ts as number) ?? (event.payload?.timestampMs as number) ?? Date.now(),
+              };
+              next.agentHeartbeats = { ...next.agentHeartbeats, [agentId]: hb };
+              // Clear stalled status when heartbeat received
+              const newStalled = new Set(next.stalledAgents);
+              newStalled.delete(agentId);
+              next.stalledAgents = newStalled;
+            }
+          } else if (event.eventType === "RecoveryStarted") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              next.recoveryBanners = {
+                ...next.recoveryBanners,
+                [agentId]: {
+                  action: (event.payload?.recoveryAction as string) ?? "retry_with_backoff",
+                  attempt: event.payload?.attempt as number ?? 1,
+                  reason: (event.payload?.reason as string) ?? (event.payload?.failureReason as string) ?? "Unknown failure",
+                },
+              };
+              next.metrics = { ...next.metrics, retryCount: next.metrics.retryCount + 1 };
+            }
+          } else if (event.eventType === "RecoverySucceeded" || event.eventType === "RecoveryCompleted") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              const entry: RecoveryEvent = {
+                jobId: event.jobId,
+                agentId,
+                step: event.payload?.step as string ?? "",
+                failureType: (event.payload?.failureType as any) ?? "llm_timeout",
+                failureReason: (event.payload?.failureReason as string) ?? "",
+                recoveryAction: (event.payload?.recoveryAction as any) ?? "retry_with_backoff",
+                attempt: event.payload?.attempt as number ?? 1,
+                outcome: "success",
+                durationMs: event.payload?.durationMs as number,
+              };
+              next.recoveryHistory = [...next.recoveryHistory, entry];
+              // Clear banner on success
+              const banners = { ...next.recoveryBanners };
+              delete banners[agentId];
+              next.recoveryBanners = banners;
+            }
+          } else if (event.eventType === "RecoveryEscalated") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              const entry: RecoveryEvent = {
+                jobId: event.jobId,
+                agentId,
+                step: event.payload?.step as string ?? "",
+                failureType: "llm_timeout",
+                failureReason: (event.payload?.reason as string) ?? "",
+                recoveryAction: "retry_with_backoff",
+                attempt: (event.payload?.maxRetries as number) ?? 3,
+                outcome: "escalated",
+              };
+              next.recoveryHistory = [...next.recoveryHistory, entry];
+              // Clear banner
+              const banners = { ...next.recoveryBanners };
+              delete banners[agentId];
+              next.recoveryBanners = banners;
+            }
+          } else if (event.eventType === "AgentStalled") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              const newStalled = new Set(next.stalledAgents);
+              newStalled.add(agentId);
+              next.stalledAgents = newStalled;
+            }
+          } else if (event.eventType === "AgentRecovered") {
+            const agentId = event.payload?.agentId as TranscreationAgentId;
+            if (agentId) {
+              const newStalled = new Set(next.stalledAgents);
+              newStalled.delete(agentId);
+              next.stalledAgents = newStalled;
+            }
+          } else if (event.eventType === "CheckpointSaved") {
+            // No state change needed, just logged in events
           }
           break;
 
@@ -302,6 +398,7 @@ export function useJobState(jobId: string | null) {
 
         case "MCP":
           next.activeProtocol = "MCP";
+          // MCP events are tool-call events; recovery events are emitted via AG-UI
           break;
       }
 

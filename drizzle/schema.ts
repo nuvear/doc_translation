@@ -220,3 +220,42 @@ export const jobSpans = mysqlTable("job_spans", {
 });
 
 export type JobSpan = typeof jobSpans.$inferSelect;
+
+// ── Job Checkpoints (self-healing durable state) ──────────────────────────────
+export const jobCheckpoints = mysqlTable("job_checkpoints", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  jobId: varchar("jobId", { length: 64 }).notNull(),
+  pageId: varchar("pageId", { length: 64 }),
+  regionId: varchar("regionId", { length: 64 }),
+  step: varchar("step", { length: 64 }).notNull(),
+  status: mysqlEnum("status", ["completed", "failed", "skipped"]).notNull().default("completed"),
+  idempotencyKey: varchar("idempotencyKey", { length: 256 }).notNull(),
+  inputHash: varchar("inputHash", { length: 64 }),
+  outputArtifact: json("outputArtifact"),
+  traceId: varchar("traceId", { length: 64 }),
+  attempt: int("attempt").default(1).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type JobCheckpoint = typeof jobCheckpoints.$inferSelect;
+export type InsertJobCheckpoint = typeof jobCheckpoints.$inferInsert;
+
+// ── Recovery History ──────────────────────────────────────────────────────────
+export const recoveryHistory = mysqlTable("recovery_history", {
+  id: int("id").autoincrement().primaryKey(),
+  jobId: varchar("jobId", { length: 64 }).notNull(),
+  pageId: varchar("pageId", { length: 64 }),
+  regionId: varchar("regionId", { length: 64 }),
+  step: varchar("step", { length: 64 }).notNull(),
+  failureType: varchar("failureType", { length: 64 }).notNull(),
+  failureReason: text("failureReason"),
+  recoveryAction: varchar("recoveryAction", { length: 64 }).notNull(),
+  attempt: int("attempt").notNull().default(1),
+  outcome: mysqlEnum("outcome", ["success", "failed", "escalated"]).notNull(),
+  durationMs: float("durationMs"),
+  traceId: varchar("traceId", { length: 64 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type RecoveryHistoryEntry = typeof recoveryHistory.$inferSelect;
+export type InsertRecoveryHistoryEntry = typeof recoveryHistory.$inferInsert;

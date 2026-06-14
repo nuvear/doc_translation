@@ -135,3 +135,92 @@
 - [x] Final TypeScript check — 0 errors
 - [x] Screenshot verification
 - [x] webdev_save_checkpoint
+
+## Self-Healing Workflow Enhancement
+
+### Bug Fixes (Immediate)
+- [ ] Diagnose exact blocking point in orchestrator (stuck at 100% idle)
+- [ ] Fix file upload → S3 → engine handoff (ensure fileKey is passed through correctly)
+- [ ] Add watchdog timer that kills stuck jobs after 2 minutes and emits RunError
+- [ ] Fix SSE client leak: ensure SSE connections are cleaned up on disconnect
+
+### Recovery Supervisor Agent
+- [ ] Add RecoverySupervisor class to transcreationEngine.ts
+- [ ] Implement heartbeat monitoring: track last-seen timestamp per agent
+- [ ] Implement stuck-task detector: A2A task remains WORKING beyond timeout threshold
+- [ ] Implement failure classifier: retryable / needs-human / terminal
+- [ ] Implement retry policy engine: exponential backoff with jitter, max 3 attempts
+- [ ] Implement circuit breaker per agent: mark degraded after 3 consecutive failures
+- [ ] Add recovery_history to job_events table
+
+### Checkpointing & Idempotency
+- [ ] Add step_checkpoints table (jobId, pageId, regionId, step, status, inputHash, outputArtifact)
+- [ ] Add idempotency key generation per step
+- [ ] Make every agent step check checkpoint before running (skip if already COMMITTED)
+- [ ] Persist checkpoint after every step completion
+- [ ] Implement rollback: restore last COMMITTED checkpoint on failure
+
+### Recovery State Machine
+- [ ] Add internal workflow states: PENDING, WORKING, VERIFYING, COMMITTED, RECOVERING, FAILED_RETRYABLE, FAILED_NEEDS_HUMAN, FAILED_TERMINAL
+- [ ] Map internal states to A2A task states in metadata
+- [ ] Emit A2A metadata with workflowState, recoveryAttempt, recoveryReason on every transition
+
+### Recovery Playbooks
+- [ ] Intake/PDF: fallback to OCR pipeline if text extraction empty/incoherent
+- [ ] Translation: retry with same idempotency key on LLM timeout; fallback model on repeated failure
+- [ ] QA: retranslate only affected region on local semantic drift
+- [ ] Wordsmith: rollback to translation version if over-edited
+- [ ] Layout fitting: ask Wordsmith for shorter alternatives on overflow
+- [ ] Renderer: font fallback on missing glyphs; rerender only failed pages
+
+### Verification Gates
+- [ ] Translation gate: preserve numbers, named entities, glossary terms
+- [ ] Wordsmith gate: shorter text still preserves meaning and tone
+- [ ] Layout gate: text fits bounding box, no overlap
+- [ ] Render gate: page count matches source
+
+### OTel Self-Healing Metrics
+- [ ] Emit recovery_attempt_count per step
+- [ ] Emit task_stuck_seconds when task exceeds threshold
+- [ ] Emit recovery_success_rate per job
+
+### Frontend Recovery UX
+- [ ] Add recovery status banner in JobPage (shows current recovery action)
+- [ ] Add per-region recovery state in A2UI surface (status: recovering, reason, attempt)
+- [ ] Add human escalation surface: overflow resolution options
+- [ ] Add AG-UI state snapshot on SSE reconnect (resync from DB events)
+- [ ] Add progress polling fallback (refetchInterval: 3000 on getJob query)
+
+### Testing
+- [ ] Add vitest tests for RecoverySupervisor
+- [ ] Add vitest tests for checkpoint idempotency
+- [ ] Add vitest tests for retry policy engine
+- [ ] Test with sample PDF (SME AI Readiness Playbook, 17 pages, EN→JA)
+
+## Self-Healing Phase 7 (Completed)
+
+### Backend Self-Healing Engine
+- [x] Extend drizzle/schema.ts with job_checkpoints and recovery_history tables
+- [x] Apply migration SQL for new tables
+- [x] Rewrite transcreationEngine.ts with RecoverySupervisor class
+- [x] Add per-LLM timeout wrapper (30s) via withTimeout()
+- [x] Add exponential backoff retry (max 3 attempts) via resilientLLM()
+- [x] Add heartbeat emitter (every 5s during active LLM calls) via startHeartbeat()
+- [x] Add idempotency keys and checkpoint persistence via commitCheckpoint()
+- [x] Emit AgentHeartbeat (AG-UI), RecoveryStarted (AG-UI), RecoverySucceeded (AG-UI), RecoveryEscalated (AG-UI), AgentStalled (AG-UI), AgentRecovered (AG-UI) events
+- [x] Persist recovery history to recovery_history table
+
+### Frontend Self-Healing UI
+- [x] Fix event protocol mismatch: recovery events moved from MCP case to AG-UI case in useJobState.ts
+- [x] Handle RecoverySucceeded and RecoveryEscalated event names (in addition to RecoveryCompleted)
+- [x] Handle AgentRecovered event to clear stalled state
+- [x] Write RecoveryBanner.tsx component (per-agent recovery status + stall warning)
+- [x] Write RecoveryHistoryPanel component (full recovery event log with outcome icons)
+- [x] Wire RecoveryBanner into AgentCard in JobPage (shows below progress bar when recovering/stalled)
+- [x] Add Recovery tab to left sidebar (4th tab with ShieldAlert icon + count badge)
+- [x] Wire RecoveryHistoryPanel into Recovery tab
+- [x] Add stalled-agent amber pulse indicator in pipeline flow visualization
+- [x] Add recovery orange pulse indicator in pipeline flow visualization
+- [x] Add stalled-agent count badge in page header
+- [x] 0 TypeScript errors confirmed
+- [x] 58 tests passing (31 agentEngine + 26 transcreationEngine + 1 auth)

@@ -209,6 +209,53 @@ export const TRANSCREATION_AGENT_META: Record<TranscreationAgentId, {
   },
 };
 
+// ── Self-Healing Types ──────────────────────────────────────────────────────
+export type RecoveryAction =
+  | "retry_with_backoff"
+  | "retry_with_simplified_prompt"
+  | "use_cached_checkpoint"
+  | "skip_and_continue"
+  | "escalate_to_human"
+  | "abort_job";
+
+export type FailureType =
+  | "llm_timeout"
+  | "llm_error"
+  | "ocr_low_confidence"
+  | "overflow_unresolvable"
+  | "s3_error"
+  | "parse_error"
+  | "unknown";
+
+export interface RecoveryEvent {
+  jobId: string;
+  agentId: TranscreationAgentId;
+  step: string;
+  failureType: FailureType;
+  failureReason: string;
+  recoveryAction: RecoveryAction;
+  attempt: number;
+  outcome: "success" | "failed" | "escalated";
+  durationMs?: number;
+}
+
+export interface AgentHeartbeat {
+  jobId: string;
+  agentId: TranscreationAgentId;
+  step: string;
+  progressPct: number;
+  message: string;
+  timestampMs: number;
+}
+
+export interface CheckpointSaved {
+  jobId: string;
+  agentId: TranscreationAgentId;
+  step: string;
+  idempotencyKey: string;
+  attempt: number;
+}
+
 // ── Job State (derived from events on frontend) ───────────────────────────────
 export interface AgentJobState {
   jobId: string;
@@ -252,4 +299,8 @@ export interface AgentJobState {
   humanInputContext?: Record<string, unknown>;
   events: JobStreamEvent[];
   outputFileUrl?: string;
+  // Self-healing state
+  recoveryHistory: RecoveryEvent[];
+  agentHeartbeats: Record<TranscreationAgentId, AgentHeartbeat>;
+  stalledAgents: Set<TranscreationAgentId>;
 }

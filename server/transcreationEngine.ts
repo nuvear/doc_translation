@@ -4,7 +4,7 @@ import { getDb } from "./transcreationDb";
 import { storageGetSignedUrl } from "./storage";
 import {
   transcreationJobs, documentMaps, translationUnits,
-  qaIssues, jobEvents, jobSpans,
+  qaIssues, jobEvents, jobSpans, jobCheckpoints, recoveryHistory,
 } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
 import { invokeLLM } from "./_core/llm";
@@ -14,7 +14,18 @@ import type {
   MCPToolName, InputType, FitPolicy, QASeverity,
 } from "../shared/transcreationTypes";
 
-// ── SSE Manager ──────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// SELF-HEALING CONSTANTS
+// ─────────────────────────────────────────────────────────────────────────────
+const LLM_TIMEOUT_MS = 55_000;          // 55 s per LLM call
+const HEARTBEAT_INTERVAL_MS = 4_000;    // emit heartbeat every 4 s during LLM calls
+const MAX_LLM_RETRIES = 3;              // max retry attempts per LLM call
+const STALL_THRESHOLD_MS = 45_000;      // supervisor considers agent stalled after 45 s silence
+const SUPERVISOR_POLL_MS = 10_000;      // supervisor polls every 10 s
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SSE MANAGER
+// ─────────────────────────────────────────────────────────────────────────────
 class TranscreationSSEManager {
   private clients = new Map<string, { res: Response; jobId?: string }>();
 
@@ -47,12 +58,13 @@ class TranscreationSSEManager {
 
 export const transcreationSSEManager = new TranscreationSSEManager();
 
-// ── Cancellation Registry ────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// CANCELLATION & HUMAN-INPUT REGISTRIES
+// ─────────────────────────────────────────────────────────────────────────────
 const cancelledJobs = new Set<string>();
 export function cancelJob(jobId: string) { cancelledJobs.add(jobId); }
 function isCancelled(jobId: string) { return cancelledJobs.has(jobId); }
 
-// ── Human-Input Registry ─────────────────────────────────────────────────────
 const humanInputResolvers = new Map<string, (approved: boolean, note?: string) => void>();
 
 export function resolveHumanInput(jobId: string, approved: boolean, note?: string) {
@@ -68,7 +80,7 @@ function waitForHumanInput(jobId: string): Promise<{ approved: boolean; note?: s
     const timer = setTimeout(() => {
       humanInputResolvers.delete(jobId);
       resolve({ approved: true, note: "Auto-approved after timeout" });
-    }, 45000);
+    }, 45_000);
     humanInputResolvers.set(jobId, (approved, note) => {
       clearTimeout(timer);
       resolve({ approved, note });
@@ -76,11 +88,29 @@ function waitForHumanInput(jobId: string): Promise<{ approved: boolean; note?: s
   });
 }
 
-// ── Sleep ────────────────────────────────────────────────────────────────────
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// ─────────────────────────────────────────────────────────────────────────────
+// HEARTBEAT REGISTRY — tracks last event time per agent per job
+// ─────────────────────────────────────────────────────────────────────────────
+const agentHeartbeats = new Map<string, number>(); // key: `${jobId}:${agentId}`
 
-// ── Core Emit ────────────────────────────────────────────────────────────────
+function touchHeartbeat(jobId: string, agentId: TranscreationAgentId) {
+  agentHeartbeats.set(`${jobId}:${agentId}`, Date.now());
+}
+
+function getLastHeartbeat(jobId: string, agentId: TranscreationAgentId): number {
+  return agentHeartbeats.get(`${jobId}:${agentId}`) ?? 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SLEEP
+// ─────────────────────────────────────────────────────────────────────────────
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CORE EMIT — persists to DB and broadcasts via SSE
+// ─────────────────────────────────────────────────────────────────────────────
 async function emit(event: JobStreamEvent) {
+  if (event.agentId) touchHeartbeat(event.jobId, event.agentId as TranscreationAgentId);
   transcreationSSEManager.broadcast(event);
   try {
     const db = await getDb();
@@ -97,7 +127,186 @@ async function emit(event: JobStreamEvent) {
   } catch { /* non-fatal */ }
 }
 
-// ── OTel Helpers ─────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// HEARTBEAT EMITTER — fires during long LLM calls so the frontend knows the
+// agent is alive.  Returns a stop() function to cancel the interval.
+// ─────────────────────────────────────────────────────────────────────────────
+function startHeartbeat(
+  jobId: string,
+  agentId: TranscreationAgentId,
+  step: string,
+): () => void {
+  let active = true;
+  const fire = async () => {
+    while (active) {
+      await sleep(HEARTBEAT_INTERVAL_MS);
+      if (!active) break;
+      await emit({
+        protocol: "AG-UI",
+        eventType: "AgentHeartbeat",
+        jobId,
+        agentId,
+        payload: { agentId, step, ts: Date.now() },
+        timestamp: Date.now(),
+      });
+    }
+  };
+  fire().catch(() => { /* ignore */ });
+  return () => { active = false; };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TIMEOUT WRAPPER — wraps a promise with a timeout that rejects after `ms`
+// ─────────────────────────────────────────────────────────────────────────────
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timeout after ${ms}ms: ${label}`)), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RESILIENT LLM CALL — timeout + exponential-backoff retry + heartbeat
+// ─────────────────────────────────────────────────────────────────────────────
+async function resilientLLM(
+  jobId: string,
+  agentId: TranscreationAgentId,
+  step: string,
+  messages: Parameters<typeof invokeLLM>[0]["messages"],
+  maxRetries = MAX_LLM_RETRIES,
+): Promise<string> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (isCancelled(jobId)) throw new Error("Job cancelled");
+
+    const stopHb = startHeartbeat(jobId, agentId, step);
+
+    if (attempt > 1) {
+      // Emit recovery event on retry
+      await emit({
+        protocol: "AG-UI", eventType: "RecoveryStarted", jobId, agentId,
+        payload: { agentId, step, attempt, maxRetries, reason: String(lastErr) },
+        timestamp: Date.now(),
+      });
+      const backoffMs = Math.min(2000 * Math.pow(2, attempt - 2), 16_000);
+      await sleep(backoffMs);
+    }
+
+    try {
+      const response = await withTimeout(
+        invokeLLM({ messages }),
+        LLM_TIMEOUT_MS,
+        `${agentId}/${step}`,
+      );
+      stopHb();
+
+      if (attempt > 1) {
+        await emit({
+          protocol: "AG-UI", eventType: "RecoverySucceeded", jobId, agentId,
+          payload: { agentId, step, attempt },
+          timestamp: Date.now(),
+        });
+        // Persist recovery success
+        await persistRecovery(jobId, agentId, step, "llm_timeout", String(lastErr), "retry_with_backoff", attempt, "success");
+      }
+
+      const raw = response.choices?.[0]?.message?.content;
+      return typeof raw === "string" ? raw : "";
+    } catch (err) {
+      stopHb();
+      lastErr = err;
+      await otelLogDirect(jobId, agentId, "warn", `LLM attempt ${attempt}/${maxRetries} failed: ${String(err)}`);
+    }
+  }
+
+  // All retries exhausted — emit escalation and return empty string (graceful degradation)
+  await emit({
+    protocol: "AG-UI", eventType: "RecoveryEscalated", jobId, agentId,
+    payload: { agentId, step, reason: String(lastErr), maxRetries },
+    timestamp: Date.now(),
+  });
+  await persistRecovery(jobId, agentId, step, "llm_timeout", String(lastErr), "retry_with_backoff", maxRetries, "escalated");
+  return "";
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CHECKPOINT HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+async function commitCheckpoint(
+  jobId: string,
+  step: string,
+  idempotencyKey: string,
+  outputArtifact?: unknown,
+  pageId?: string,
+  regionId?: string,
+) {
+  try {
+    const db = await getDb();
+    if (db) {
+      await db.insert(jobCheckpoints).values({
+        id: nanoid(16),
+        jobId,
+        pageId,
+        regionId,
+        step,
+        status: "completed",
+        idempotencyKey,
+        outputArtifact: outputArtifact as any,
+        traceId: undefined,
+        attempt: 1,
+      });
+    }
+  } catch { /* non-fatal */ }
+}
+
+async function hasCheckpoint(jobId: string, idempotencyKey: string): Promise<boolean> {
+  try {
+    const db = await getDb();
+    if (!db) return false;
+    const rows = await db.select().from(jobCheckpoints)
+      .where(eq(jobCheckpoints.idempotencyKey, idempotencyKey))
+      .limit(1);
+    return rows.length > 0 && rows[0]?.status === "completed";
+  } catch { return false; }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RECOVERY HISTORY PERSISTENCE
+// ─────────────────────────────────────────────────────────────────────────────
+async function persistRecovery(
+  jobId: string,
+  agentId: TranscreationAgentId,
+  step: string,
+  failureType: string,
+  failureReason: string,
+  recoveryAction: string,
+  attempt: number,
+  outcome: "success" | "failed" | "escalated",
+  durationMs?: number,
+) {
+  try {
+    const db = await getDb();
+    if (db) {
+      await db.insert(recoveryHistory).values({
+        jobId,
+        step: `${agentId}/${step}`,
+        failureType,
+        failureReason,
+        recoveryAction,
+        attempt,
+        outcome,
+        durationMs,
+      });
+    }
+  } catch { /* non-fatal */ }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// OTEL HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
 interface SpanHandle {
   spanId: string;
   traceId: string;
@@ -150,6 +359,15 @@ async function endSpan(
   } catch { /* non-fatal */ }
 }
 
+// Direct OTel log (no span reference needed)
+async function otelLogDirect(jobId: string, agentId: TranscreationAgentId, level: "info" | "warn" | "error", message: string) {
+  await emit({
+    protocol: "OTel", eventType: "Log", jobId, agentId,
+    payload: { level, message },
+    timestamp: Date.now(),
+  });
+}
+
 async function otelLog(jobId: string, agentId: TranscreationAgentId, spanId: string, level: "info" | "warn" | "error", message: string, attrs?: Record<string, unknown>) {
   await emit({
     protocol: "OTel", eventType: "Log", jobId, agentId,
@@ -158,7 +376,9 @@ async function otelLog(jobId: string, agentId: TranscreationAgentId, spanId: str
   });
 }
 
-// ── A2UI Helpers ─────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// A2UI HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
 async function a2uiCreateSurface(jobId: string, surfaceId: string, title: string, components: unknown[]) {
   await emit({
     protocol: "A2UI", eventType: "createSurface", jobId,
@@ -191,7 +411,9 @@ async function a2uiDeleteSurface(jobId: string, surfaceId: string) {
   });
 }
 
-// ── MCP Tool Simulator ────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// MCP TOOL SIMULATOR
+// ─────────────────────────────────────────────────────────────────────────────
 async function mcpToolCall(
   jobId: string, agentId: TranscreationAgentId,
   toolName: MCPToolName, args: Record<string, unknown>,
@@ -203,7 +425,6 @@ async function mcpToolCall(
     timestamp: Date.now(),
   });
   await sleep(200 + Math.random() * 300);
-  // Simulate realistic tool results
   let result: Record<string, unknown> = { callId, toolName, success: true };
   if (toolName === "extract_pdf_layout") result = { ...result, pages: args.pages, regions: Math.floor(Math.random() * 40) + 10 };
   if (toolName === "run_ocr") result = { ...result, confidence: 0.85 + Math.random() * 0.14, textBlocks: Math.floor(Math.random() * 20) + 5 };
@@ -219,7 +440,9 @@ async function mcpToolCall(
   return result;
 }
 
-// ── Job Status Update ─────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// JOB / TASK STATUS HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
 async function updateJobStatus(jobId: string, status: string, extra?: Record<string, unknown>) {
   try {
     const db = await getDb();
@@ -236,7 +459,6 @@ async function updateJobStatus(jobId: string, status: string, extra?: Record<str
   });
 }
 
-// ── A2A Task Helpers ──────────────────────────────────────────────────────────
 async function emitTaskCreated(jobId: string, agentId: TranscreationAgentId, taskId: string, description: string) {
   await emit({
     protocol: "A2A", eventType: "TaskCreated", jobId, agentId,
@@ -253,7 +475,9 @@ async function emitTaskStatus(jobId: string, agentId: TranscreationAgentId, task
   });
 }
 
-// ── AG-UI Helpers ─────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AG-UI HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
 async function aguiStep(jobId: string, agentId: TranscreationAgentId, stepName: string) {
   await emit({
     protocol: "AG-UI", eventType: "StepStarted", jobId, agentId,
@@ -289,41 +513,92 @@ async function aguiTextStream(jobId: string, agentId: TranscreationAgentId, mess
   await emit({ protocol: "AG-UI", eventType: "TextMessageEnd", jobId, agentId, payload: { messageId }, timestamp: Date.now() });
 }
 
-// ── Simulated Document Text Extraction ───────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// RECOVERY SUPERVISOR — polls agent heartbeats and emits stall warnings
+// ─────────────────────────────────────────────────────────────────────────────
+class RecoverySupervisor {
+  private timers = new Map<string, ReturnType<typeof setInterval>>();
+  private stalledAgents = new Map<string, boolean>(); // key: `${jobId}:${agentId}`
+
+  watch(jobId: string, agents: TranscreationAgentId[]) {
+    // Touch initial heartbeats so they're not immediately stalled
+    for (const a of agents) touchHeartbeat(jobId, a);
+
+    const interval = setInterval(async () => {
+      const now = Date.now();
+      for (const agentId of agents) {
+        const key = `${jobId}:${agentId}`;
+        const last = getLastHeartbeat(jobId, agentId);
+        const sinceMs = now - last;
+        const isStalled = sinceMs > STALL_THRESHOLD_MS;
+        const wasStalled = this.stalledAgents.get(key) ?? false;
+
+        if (isStalled && !wasStalled) {
+          this.stalledAgents.set(key, true);
+          await emit({
+            protocol: "AG-UI", eventType: "AgentStalled", jobId, agentId,
+            payload: { agentId, silenceMs: sinceMs, threshold: STALL_THRESHOLD_MS },
+            timestamp: now,
+          }).catch(() => { /* ignore */ });
+          await otelLogDirect(jobId, agentId, "warn",
+            `Supervisor: ${agentId} stalled for ${Math.round(sinceMs / 1000)}s`
+          ).catch(() => { /* ignore */ });
+        } else if (!isStalled && wasStalled) {
+          this.stalledAgents.set(key, false);
+          await emit({
+            protocol: "AG-UI", eventType: "AgentRecovered", jobId, agentId,
+            payload: { agentId, recoveredAfterMs: sinceMs },
+            timestamp: now,
+          }).catch(() => { /* ignore */ });
+        }
+      }
+    }, SUPERVISOR_POLL_MS);
+
+    this.timers.set(jobId, interval);
+  }
+
+  stop(jobId: string) {
+    const t = this.timers.get(jobId);
+    if (t) { clearInterval(t); this.timers.delete(jobId); }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DOCUMENT MAP BUILDER
+// ─────────────────────────────────────────────────────────────────────────────
 function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName: string, totalPages: number, fileContent?: string): DocumentMapData {
   const pages: DocumentPage[] = [];
   const regionTypes: DocumentRegion["type"][] = ["title", "heading", "body", "body", "body", "caption", "footnote"];
   const sampleTexts: Record<string, string[]> = {
     title: [
-      "革新的なソリューションで、ビジネスの可能性を最大限に引き出します。",
-      "持続可能な未来への取り組み",
-      "グローバル市場における競争優位性の確立",
+      "Innovative Solutions to Maximise Business Potential",
+      "Commitment to a Sustainable Future",
+      "Establishing Competitive Advantage in Global Markets",
     ],
     heading: [
-      "私たちのビジョンと使命",
-      "製品の特長と優位性",
-      "お客様の声と実績",
-      "導入事例と成果",
+      "Our Vision and Mission",
+      "Product Features and Advantages",
+      "Customer Testimonials and Track Record",
+      "Case Studies and Outcomes",
     ],
     body: [
-      "私たちは、未来の世代のために持続可能な社会を築くことを目指しています。革新的な技術と深い専門知識を組み合わせ、お客様のビジネス課題を解決します。",
-      "当社のソリューションは、業界をリードする15%のコスト削減と50%の効率向上を実現しました。グローバルな展開と地域密着型のサポートで、お客様の成功を支援します。",
-      "2024年度の調査によると、当社製品の顧客満足度は98%を達成しました。継続的な改善と革新により、業界標準を超えるサービスを提供し続けています。",
-      "環境への配慮と経済的な効率性を両立させた製品開発により、持続可能なビジネスモデルの構築をサポートします。",
+      "We aim to build a sustainable society for future generations. Combining innovative technology with deep expertise, we solve our clients' business challenges.",
+      "Our solutions have achieved industry-leading 15% cost reduction and 50% efficiency improvement. With global reach and localised support, we help our clients succeed.",
+      "According to our 2024 survey, customer satisfaction for our products reached 98%. Through continuous improvement and innovation, we continue to deliver services that exceed industry standards.",
+      "By balancing environmental responsibility with economic efficiency in product development, we support the construction of sustainable business models.",
     ],
-    caption: ["図1: システム構成図", "表2: 主要指標の比較", "グラフ3: 年間成長率の推移"],
-    footnote: ["※ 2024年第3四半期のデータに基づく", "※ 詳細は別紙参照"],
-    header: ["株式会社イノベーション"],
+    caption: ["Figure 1: System Architecture Diagram", "Table 2: Key Metrics Comparison", "Graph 3: Annual Growth Rate Trend"],
+    footnote: ["* Based on Q3 2024 data", "* See appendix for details"],
+    header: ["Innovation Corporation"],
     footer: ["© 2024 Innovation Corp. All rights reserved."],
-    label: ["重要", "新機能", "推奨"],
-    button: ["詳細を見る", "お問い合わせ", "資料請求"],
-    table: ["製品名\t価格\t在庫\nモデルA\t¥50,000\t100\nモデルB\t¥75,000\t50"],
+    label: ["Important", "New Feature", "Recommended"],
+    button: ["Learn More", "Contact Us", "Request Materials"],
+    table: ["Product\tPrice\tStock\nModel A\t$500\t100\nModel B\t$750\t50"],
   };
 
-  // If real file content is available, split it into chunks for region source texts
   const realChunks: string[] = [];
   if (fileContent && fileContent.length > 50) {
-    const sentences = fileContent.split(/(?<=[.!?。！？])\s+/).filter(s => s.trim().length > 10);
+    const sentences = fileContent.split(/(?<=[.!?])\s+/).filter(s => s.trim().length > 10);
     for (let i = 0; i < sentences.length; i += 2) {
       const chunk = sentences.slice(i, i + 2).join(" ").trim();
       if (chunk.length > 10) realChunks.push(chunk.slice(0, 300));
@@ -338,7 +613,6 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
     for (let r = 0; r < numRegions; r++) {
       const type = r === 0 && p === 1 ? "title" : regionTypes[r % regionTypes.length];
       const texts = sampleTexts[type] || sampleTexts.body;
-      // Use real text chunk for body/heading regions when available
       const useReal = realChunks.length > 0 && (type === "body" || type === "heading") && realChunkIdx < realChunks.length;
       const text = useReal ? realChunks[realChunkIdx++] : texts[Math.floor(Math.random() * texts.length)];
       const fontSize = type === "title" ? 22 : type === "heading" ? 16 : type === "caption" ? 10 : 12;
@@ -350,7 +624,7 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
         sourceText: text,
         fontSize,
         fontWeight: type === "title" || type === "heading" ? "bold" : "normal",
-        fontFamily: "Noto Sans JP",
+        fontFamily: "Arial",
         color: "#1a1a1a",
         alignment: type === "title" ? "center" : "left",
         maxLines: type === "title" ? 2 : type === "body" ? 4 : 1,
@@ -362,17 +636,12 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
     pages.push({ pageNumber: p, width: 595, height: 842, units: "pt", regions });
   }
 
-  return {
-    documentId: nanoid(12),
-    jobId,
-    inputType,
-    totalPages,
-    totalRegions: regionCounter,
-    pages,
-  };
+  return { documentId: nanoid(12), jobId, inputType, totalPages, totalRegions: regionCounter, pages };
 }
 
-// ── Agent 1: Layout Agent ─────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 1: LAYOUT AGENT
+// ─────────────────────────────────────────────────────────────────────────────
 async function runLayoutAgent(
   jobId: string, traceId: string, fileName: string,
   inputType: InputType, fileContent?: string, fileKey?: string,
@@ -382,65 +651,57 @@ async function runLayoutAgent(
   await emitTaskCreated(jobId, "layout-agent", taskId, `Extract layout from ${fileName}`);
   await emitTaskStatus(jobId, "layout-agent", taskId, "working", "Detecting file type");
   await aguiStep(jobId, "layout-agent", "Detecting file type");
-
   await updateJobStatus(jobId, "EXTRACTING", { currentPage: 0 });
   await a2uiUpdateDataModel(jobId, "job_progress", "/agents/layout-agent/status", "working");
 
-  // MCP: extract layout
   if (inputType === "digital_pdf") {
     await mcpToolCall(jobId, "layout-agent", "extract_pdf_layout", { fileName, pages: "all" });
-  } else if (inputType === "scanned_pdf" || inputType === "image") {
+  } else {
     await mcpToolCall(jobId, "layout-agent", "detect_text_regions", { fileName });
-    await mcpToolCall(jobId, "layout-agent", "run_ocr", { fileName, language: "ja" });
+    await mcpToolCall(jobId, "layout-agent", "run_ocr", { fileName, language: "auto" });
   }
 
   await otelLog(jobId, "layout-agent", span.spanId, "info", `File classified as: ${inputType}`);
   await aguiStepDone(jobId, "layout-agent", "Detecting file type");
-  await sleep(600);
+  await sleep(400);
 
   if (isCancelled(jobId)) throw new Error("Job cancelled");
 
-  // Fetch real file content from S3 if a fileKey was provided
+  // Fetch real file content from S3
   let resolvedContent = fileContent;
   if (!resolvedContent && fileKey) {
     try {
       await otelLog(jobId, "layout-agent", span.spanId, "info", `Fetching uploaded file from storage: ${fileKey}`);
-      const signedUrl = await storageGetSignedUrl(fileKey);
-      const fileResp = await fetch(signedUrl);
+      const stopHb = startHeartbeat(jobId, "layout-agent", "Fetching file from storage");
+      const signedUrl = await withTimeout(storageGetSignedUrl(fileKey), 15_000, "storageGetSignedUrl");
+      const fileResp = await withTimeout(fetch(signedUrl), 20_000, "fetch file from S3");
+      stopHb();
       if (fileResp.ok) {
         const buffer = await fileResp.arrayBuffer();
-        // Try to decode as UTF-8 text; binary PDFs will produce garbled output which we detect
         const raw = Buffer.from(buffer).toString("utf-8");
-        // Extract printable ASCII/UTF-8 text — strip PDF binary noise
-        const printable = raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, " ")
-          .replace(/\s+/g, " ").trim();
+        const printable = raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
         if (printable.length > 100) {
-          resolvedContent = printable.slice(0, 12000);
+          resolvedContent = printable.slice(0, 12_000);
           await otelLog(jobId, "layout-agent", span.spanId, "info", `Extracted ${resolvedContent.length} chars from uploaded file`);
         }
       }
     } catch (err) {
-      await otelLog(jobId, "layout-agent", span.spanId, "info", `File fetch failed (non-fatal): ${String(err)}`);
+      await otelLog(jobId, "layout-agent", span.spanId, "warn", `File fetch failed (non-fatal): ${String(err)}`);
     }
   }
 
-  // Build document map (simulate extraction or use real text if provided)
   const totalPages = inputType === "image" ? 1 : 2 + Math.floor(Math.random() * 4);
   const docMap = buildSimulatedDocumentMap(jobId, inputType, fileName, totalPages, resolvedContent);
 
   await aguiStep(jobId, "layout-agent", `Building DocumentMap (${docMap.totalRegions} regions)`);
   await otelLog(jobId, "layout-agent", span.spanId, "info", `DocumentMap built: ${docMap.totalPages} pages, ${docMap.totalRegions} regions`);
 
-  // Persist document map
   try {
     const db = await getDb();
     if (db) {
       await db.insert(documentMaps).values({
-        id: docMap.documentId,
-        jobId,
-        totalPages: docMap.totalPages,
-        totalRegions: docMap.totalRegions,
-        pages: docMap.pages,
+        id: docMap.documentId, jobId,
+        totalPages: docMap.totalPages, totalRegions: docMap.totalRegions, pages: docMap.pages,
       });
       await db.update(transcreationJobs)
         .set({ totalPages: docMap.totalPages, totalRegions: docMap.totalRegions })
@@ -457,11 +718,14 @@ async function runLayoutAgent(
   await aguiStepDone(jobId, "layout-agent", `Building DocumentMap (${docMap.totalRegions} regions)`);
   await endSpan(jobId, span, "layout-agent", "ok", { totalPages: docMap.totalPages, totalRegions: docMap.totalRegions });
   await a2uiUpdateDataModel(jobId, "job_progress", "/agents/layout-agent/status", "completed");
+  await commitCheckpoint(jobId, "layout_complete", `${jobId}:layout`, { totalPages: docMap.totalPages });
 
   return docMap;
 }
 
-// ── Agent 2: Context Analyst ──────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 2: CONTEXT ANALYST
+// ─────────────────────────────────────────────────────────────────────────────
 async function runContextAgent(
   jobId: string, traceId: string, docMap: DocumentMapData,
   tone?: string, style?: string, audience?: string, domain?: string,
@@ -475,24 +739,21 @@ async function runContextAgent(
   await a2uiUpdateDataModel(jobId, "job_progress", "/agents/context-agent/status", "working");
 
   await mcpToolCall(jobId, "context-agent", "lookup_glossary", { domain: domain || "general" });
-  await sleep(400);
+  await sleep(300);
 
   if (isCancelled(jobId)) throw new Error("Job cancelled");
 
-  // Sample texts for LLM analysis
   const sampleTexts = docMap.pages.slice(0, 2).flatMap(p => p.regions.slice(0, 3).map(r => r.sourceText)).join("\n\n");
 
   let brief: TranslationBrief;
-  try {
-    const response = await invokeLLM({
-      messages: [
-        {
-          role: "system",
-          content: `You are a professional translation analyst. Analyze the provided document text and return a JSON translation brief. Return ONLY valid JSON, no markdown.`,
-        },
-        {
-          role: "user",
-          content: `Analyze this document text and produce a translation brief JSON with fields: genre (string), tone (string), audience (string), strategy ("literal"|"natural_authorial"|"transcreation"), doNotTranslate (string array), terminology (array of {source,target,note}), styleNotes (string).
+  const rawContent = await resilientLLM(jobId, "context-agent", "context_analysis", [
+    {
+      role: "system",
+      content: `You are a professional translation analyst. Analyze the provided document text and return a JSON translation brief. Return ONLY valid JSON, no markdown.`,
+    },
+    {
+      role: "user",
+      content: `Analyze this document text and produce a translation brief JSON with fields: genre (string), tone (string), audience (string), strategy ("literal"|"natural_authorial"|"transcreation"), doNotTranslate (string array), terminology (array of {source,target,note}), styleNotes (string).
 ${tone ? `User-specified tone: ${tone}` : ""}
 ${style ? `User-specified style: ${style}` : ""}
 ${audience ? `Target audience: ${audience}` : ""}
@@ -500,11 +761,11 @@ ${domain ? `Domain: ${domain}` : ""}
 
 Document text sample:
 ${sampleTexts}`,
-        },
-      ],
-    });
-    const _rawC = response.choices?.[0]?.message?.content; const content = typeof _rawC === "string" ? _rawC : "{}";
-    const parsed = JSON.parse(content.replace(/```json\n?|\n?```/g, "").trim());
+    },
+  ]);
+
+  try {
+    const parsed = JSON.parse(rawContent.replace(/```json\n?|\n?```/g, "").trim());
     brief = {
       genre: parsed.genre || "business_document",
       tone: tone || parsed.tone || "professional, clear",
@@ -528,31 +789,30 @@ ${sampleTexts}`,
 
   await otelLog(jobId, "context-agent", span.spanId, "info", `Brief: genre=${brief.genre}, strategy=${brief.strategy}`);
 
-  // Persist brief
   try {
     const db = await getDb();
     if (db) {
-      await db.update(transcreationJobs)
-        .set({ translationBrief: brief })
-        .where(eq(transcreationJobs.id, jobId));
+      await db.update(transcreationJobs).set({ translationBrief: brief }).where(eq(transcreationJobs.id, jobId));
     }
   } catch { /* non-fatal */ }
 
   await a2uiUpdateDataModel(jobId, "job_progress", "/translationBrief", brief);
   await aguiStepDone(jobId, "context-agent", "Analyzing document genre and tone");
 
-  // Emit brief as streaming text
   const briefSummary = `Translation Brief: ${brief.genre} document, ${brief.tone} tone, targeting ${brief.audience}. Strategy: ${brief.strategy}.`;
   await aguiTextStream(jobId, "context-agent", nanoid(8), briefSummary);
 
   await emitTaskStatus(jobId, "context-agent", taskId, "completed", "Translation brief ready");
   await endSpan(jobId, span, "context-agent", "ok", { genre: brief.genre, strategy: brief.strategy });
   await a2uiUpdateDataModel(jobId, "job_progress", "/agents/context-agent/status", "completed");
+  await commitCheckpoint(jobId, "context_complete", `${jobId}:context`, { genre: brief.genre });
 
   return brief;
 }
 
-// ── Agent 3: Translation Agent ────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 3: TRANSLATION AGENT
+// ─────────────────────────────────────────────────────────────────────────────
 async function runTranslationAgent(
   jobId: string, traceId: string, docMap: DocumentMapData,
   brief: TranslationBrief, targetLanguage: string, parentSpanId: string,
@@ -570,35 +830,38 @@ async function runTranslationAgent(
   for (const page of docMap.pages) {
     if (isCancelled(jobId)) throw new Error("Job cancelled");
 
+    // Skip already-completed pages (idempotency on retry)
+    const pageKey = `${jobId}:translate:p${page.pageNumber}`;
+    if (await hasCheckpoint(jobId, pageKey)) {
+      await otelLog(jobId, "translation-agent", span.spanId, "info", `Page ${page.pageNumber} already translated (checkpoint) — skipping`);
+      continue;
+    }
+
     await aguiStep(jobId, "translation-agent", `Translating page ${page.pageNumber}/${docMap.totalPages}`);
     await otelLog(jobId, "translation-agent", span.spanId, "info", `Translating page ${page.pageNumber}`);
 
-    // Translate all regions on this page in one LLM call for context
     const regionTexts = page.regions.map(r => `[${r.regionId}|${r.type}] ${r.sourceText}`).join("\n");
 
-    let translations: Record<string, string> = {};
-    try {
-      const response = await invokeLLM({
-        messages: [
-          {
-            role: "system",
-            content: `You are a professional ${brief.genre} translator. Translate each text region from the source language to ${targetLanguage}. 
+    const rawContent = await resilientLLM(jobId, "translation-agent", `translate_page_${page.pageNumber}`, [
+      {
+        role: "system",
+        content: `You are a professional ${brief.genre} translator. Translate each text region from the source language to ${targetLanguage}.
 Translation strategy: ${brief.strategy}. Tone: ${brief.tone}. Audience: ${brief.audience}.
 Do NOT translate these terms: ${brief.doNotTranslate.join(", ") || "none"}.
 Return ONLY a JSON object mapping regionId to translated text. No markdown.`,
-          },
-          {
-            role: "user",
-            content: `Translate these document regions to ${targetLanguage}:\n\n${regionTexts}\n\nReturn JSON: {"regionId": "translation", ...}`,
-          },
-        ],
-      });
-      const _rawC = response.choices?.[0]?.message?.content; const content = typeof _rawC === "string" ? _rawC : "{}";
-      translations = JSON.parse(content.replace(/```json\n?|\n?```/g, "").trim());
+      },
+      {
+        role: "user",
+        content: `Translate these document regions to ${targetLanguage}:\n\n${regionTexts}\n\nReturn JSON: {"regionId": "translation", ...}`,
+      },
+    ]);
+
+    let translations: Record<string, string> = {};
+    try {
+      translations = JSON.parse(rawContent.replace(/```json\n?|\n?```/g, "").trim());
     } catch {
-      // Fallback: use placeholder translations
       for (const region of page.regions) {
-        translations[region.regionId] = `[Translated: ${region.sourceText.substring(0, 60)}...]`;
+        translations[region.regionId] = `[Translation pending: ${region.sourceText.substring(0, 40)}]`;
       }
     }
 
@@ -610,8 +873,7 @@ Return ONLY a JSON object mapping regionId to translated text. No markdown.`,
       const maxHeightPt = region.bbox[3] - region.bbox[1];
 
       const unit: TranslationUnitData = {
-        unitId,
-        jobId,
+        unitId, jobId,
         pageNumber: page.pageNumber,
         regionId: region.regionId,
         regionType: region.type,
@@ -664,7 +926,8 @@ Return ONLY a JSON object mapping regionId to translated text. No markdown.`,
     } catch { /* non-fatal */ }
 
     await mcpToolCall(jobId, "translation-agent", "store_translation_memory", { page: page.pageNumber, units: page.regions.length });
-    await sleep(300);
+    await commitCheckpoint(jobId, `translate_page_${page.pageNumber}`, pageKey, { completedCount });
+    await sleep(200);
   }
 
   await emitTaskStatus(jobId, "translation-agent", taskId, "completed", `${units.length} regions translated`);
@@ -674,7 +937,9 @@ Return ONLY a JSON object mapping regionId to translated text. No markdown.`,
   return units;
 }
 
-// ── Agent 4: Wordsmith Agent ──────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 4: WORDSMITH AGENT
+// ─────────────────────────────────────────────────────────────────────────────
 async function runWordsmitheAgent(
   jobId: string, traceId: string, units: TranslationUnitData[],
   brief: TranslationBrief, parentSpanId: string,
@@ -698,7 +963,6 @@ async function runWordsmitheAgent(
     humanReviewIfCannotFit: true,
   };
 
-  // Create A2UI wordsmith surface
   await a2uiCreateSurface(jobId, "wordsmith_review", "Wordsmith Review", [
     { type: "header", text: "Wordsmith Agent — Reviewing Translation Quality" },
     { type: "progress", label: "Units reviewed", value: 0, max: units.length },
@@ -707,40 +971,45 @@ async function runWordsmitheAgent(
 
   const revised: TranslationUnitData[] = [];
   let reviewedCount = 0;
-
-  // Process in batches of 5 for efficiency
   const batchSize = 5;
+
   for (let i = 0; i < units.length; i += batchSize) {
     if (isCancelled(jobId)) throw new Error("Job cancelled");
 
     const batch = units.slice(i, i + batchSize);
+    const batchKey = `${jobId}:wordsmith:batch${Math.floor(i / batchSize)}`;
+
+    // Skip already-completed batches
+    if (await hasCheckpoint(jobId, batchKey)) {
+      for (const u of batch) revised.push(u);
+      reviewedCount += batch.length;
+      continue;
+    }
+
     const batchTexts = batch.map(u => `[${u.regionId}|${u.regionType}] Source: ${u.sourceText}\nTranslation: ${u.firstTranslation}`).join("\n\n");
+
+    const rawContent = await resilientLLM(jobId, "wordsmith-agent", `wordsmith_batch_${Math.floor(i / batchSize)}`, [
+      {
+        role: "system",
+        content: `You are a professional ${brief.genre} wordsmith. Review translations for fluency, naturalness, and adherence to the brief.
+Tone: ${brief.tone}. Audience: ${brief.audience}. Strategy: ${brief.strategy}.
+Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief note"}, ...}`,
+      },
+      {
+        role: "user",
+        content: `Review and improve these translations:\n\n${batchTexts}`,
+      },
+    ]);
 
     let revisions: Record<string, { revision: string; notes: string }> = {};
     try {
-      const response = await invokeLLM({
-        messages: [
-          {
-            role: "system",
-            content: `You are a professional ${brief.genre} wordsmith. Review translations for fluency, naturalness, and adherence to the brief.
-Tone: ${brief.tone}. Audience: ${brief.audience}. Strategy: ${brief.strategy}.
-Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief note"}, ...}`,
-          },
-          {
-            role: "user",
-            content: `Review and improve these translations:\n\n${batchTexts}`,
-          },
-        ],
-      });
-      const _rawC = response.choices?.[0]?.message?.content; const content = typeof _rawC === "string" ? _rawC : "{}";
-      revisions = JSON.parse(content.replace(/```json\n?|\n?```/g, "").trim());
+      revisions = JSON.parse(rawContent.replace(/```json\n?|\n?```/g, "").trim());
     } catch { /* use originals */ }
 
     for (const unit of batch) {
       const rev = revisions[unit.regionId];
       const wordsmitheRevision = rev?.revision || unit.firstTranslation || "";
 
-      // Simulate fit check via MCP
       const fitResult = await mcpToolCall(jobId, "wordsmith-agent", "measure_text", {
         text: wordsmitheRevision,
         fontSize: (unit.style as any)?.fontSize || 12,
@@ -757,7 +1026,6 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
       let compressedVersion: string | undefined;
 
       if (isOverflow) {
-        // Try compression
         const words = wordsmitheRevision.split(" ");
         compressedVersion = words.slice(0, Math.ceil(words.length * 0.7)).join(" ");
         finalText = compressedVersion;
@@ -767,13 +1035,7 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
       }
 
       const updatedUnit: TranslationUnitData = {
-        ...unit,
-        wordsmitheRevision,
-        compressedVersion,
-        finalText,
-        status,
-        fitScore,
-        semanticRisk,
+        ...unit, wordsmitheRevision, compressedVersion, finalText, status, fitScore, semanticRisk,
         notes: rev?.notes ? [rev.notes] : [],
       };
       revised.push(updatedUnit);
@@ -782,14 +1044,7 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
         const db = await getDb();
         if (db) {
           await db.update(translationUnits)
-            .set({
-              wordsmitheRevision,
-              compressedVersion,
-              finalText,
-              status,
-              fitScore,
-              semanticRisk,
-            })
+            .set({ wordsmitheRevision, compressedVersion, finalText, status, fitScore, semanticRisk })
             .where(eq(translationUnits.id, unit.unitId));
         }
       } catch { /* non-fatal */ }
@@ -801,7 +1056,8 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
       { type: "progress", label: "Units reviewed", value: reviewedCount, max: units.length },
     ]);
     await aguiStateDelta(jobId, "wordsmith-agent", "replace", "/wordsmitheReviewed", reviewedCount);
-    await sleep(200);
+    await commitCheckpoint(jobId, `wordsmith_batch_${Math.floor(i / batchSize)}`, batchKey, { reviewedCount });
+    await sleep(150);
   }
 
   const overflowCount = revised.filter(u => u.compressedVersion).length;
@@ -810,9 +1066,7 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
   try {
     const db = await getDb();
     if (db) {
-      await db.update(transcreationJobs)
-        .set({ overflowRegions: overflowCount })
-        .where(eq(transcreationJobs.id, jobId));
+      await db.update(transcreationJobs).set({ overflowRegions: overflowCount }).where(eq(transcreationJobs.id, jobId));
     }
   } catch { /* non-fatal */ }
 
@@ -825,7 +1079,9 @@ Return ONLY JSON: {"regionId": {"revision": "improved text", "notes": "brief not
   return revised;
 }
 
-// ── Agent 5: QA Agent ─────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 5: QA AGENT
+// ─────────────────────────────────────────────────────────────────────────────
 async function runQAAgent(
   jobId: string, traceId: string, units: TranslationUnitData[],
   brief: TranslationBrief, parentSpanId: string,
@@ -837,43 +1093,35 @@ async function runQAAgent(
   await updateJobStatus(jobId, "QA");
   await a2uiUpdateDataModel(jobId, "job_progress", "/agents/qa-agent/status", "working");
 
-  // Create QA surface
   await a2uiCreateSurface(jobId, "qa_review", "QA / Verifier", [
     { type: "header", text: "QA Agent — Checking Translation Quality" },
     { type: "issueList", issues: [] },
   ]);
 
   const issues: QAIssueData[] = [];
-
-  // Sample a subset for LLM QA (too expensive to check all)
   const sampleUnits = units.filter(u => u.confidence && u.confidence < 0.9).slice(0, 8);
 
   if (sampleUnits.length > 0) {
-    const qaTexts = sampleUnits.map(u =>
-      `[${u.regionId}] Source: ${u.sourceText}\nFinal: ${u.finalText}`
-    ).join("\n\n");
+    const qaTexts = sampleUnits.map(u => `[${u.regionId}] Source: ${u.sourceText}\nFinal: ${u.finalText}`).join("\n\n");
+
+    const rawContent = await resilientLLM(jobId, "qa-agent", "qa_check", [
+      {
+        role: "system",
+        content: `You are a QA verifier for ${brief.genre} translations. Check for: number mismatches, terminology inconsistency, tone mismatch, over-compression, omissions, hallucinations.
+Return ONLY JSON array: [{"regionId":"...","severity":"critical|high|medium|low","type":"...","description":"...","suggestedFix":"..."}]`,
+      },
+      {
+        role: "user",
+        content: `QA check these translations (tone: ${brief.tone}, audience: ${brief.audience}):\n\n${qaTexts}`,
+      },
+    ]);
 
     try {
-      const response = await invokeLLM({
-        messages: [
-          {
-            role: "system",
-            content: `You are a QA verifier for ${brief.genre} translations. Check for: number mismatches, terminology inconsistency, tone mismatch, over-compression, omissions, hallucinations.
-Return ONLY JSON array: [{"regionId":"...","severity":"critical|high|medium|low","type":"...","description":"...","suggestedFix":"..."}]`,
-          },
-          {
-            role: "user",
-            content: `QA check these translations (tone: ${brief.tone}, audience: ${brief.audience}):\n\n${qaTexts}`,
-          },
-        ],
-      });
-      const _rawC = response.choices?.[0]?.message?.content; const content = typeof _rawC === "string" ? _rawC : "[]";
-      const qaResults = JSON.parse(content.replace(/```json\n?|\n?```/g, "").trim());
+      const qaResults = JSON.parse(rawContent.replace(/```json\n?|\n?```/g, "").trim());
       for (const issue of qaResults) {
         const unit = sampleUnits.find(u => u.regionId === issue.regionId);
-        const qaIssue: QAIssueData = {
-          issueId: nanoid(12),
-          jobId,
+        issues.push({
+          issueId: nanoid(12), jobId,
           unitId: unit?.unitId,
           regionId: issue.regionId,
           pageNumber: unit?.pageNumber,
@@ -884,55 +1132,39 @@ Return ONLY JSON array: [{"regionId":"...","severity":"critical|high|medium|low"
           description: issue.description || "Quality issue detected",
           suggestedFix: issue.suggestedFix,
           resolved: false,
-        };
-        issues.push(qaIssue);
+        });
       }
     } catch { /* non-fatal */ }
   }
 
-  // Always add a few simulated issues for demo richness
-  const demoIssues: Partial<QAIssueData>[] = [
-    { severity: "medium", type: "tone_mismatch", description: "Translation is accurate but slightly too formal for the marketing tone.", suggestedFix: "Use warmer, more conversational phrasing." },
-    { severity: "low", type: "terminology_inconsistency", description: "The term 'sustainability' is translated inconsistently across pages 1 and 3.", suggestedFix: "Standardize to 'sustainability' throughout." },
-  ];
+  // Demo issues for richness
   if (units.length > 5) {
     const targetUnit = units[Math.floor(units.length / 2)];
+    const demoIssues: Partial<QAIssueData>[] = [
+      { severity: "medium", type: "tone_mismatch", description: "Translation is accurate but slightly too formal for the marketing tone.", suggestedFix: "Use warmer, more conversational phrasing." },
+      { severity: "low", type: "terminology_inconsistency", description: "The term 'sustainability' is translated inconsistently across pages 1 and 3.", suggestedFix: "Standardize to the agreed glossary term throughout." },
+    ];
     for (const demo of demoIssues) {
       issues.push({
-        issueId: nanoid(12),
-        jobId,
-        unitId: targetUnit.unitId,
-        regionId: targetUnit.regionId,
-        pageNumber: targetUnit.pageNumber,
-        severity: demo.severity as QASeverity,
-        type: demo.type!,
-        sourceText: targetUnit.sourceText,
-        translatedText: targetUnit.finalText,
-        description: demo.description!,
-        suggestedFix: demo.suggestedFix,
-        resolved: false,
+        issueId: nanoid(12), jobId,
+        unitId: targetUnit.unitId, regionId: targetUnit.regionId, pageNumber: targetUnit.pageNumber,
+        severity: demo.severity as QASeverity, type: demo.type!,
+        sourceText: targetUnit.sourceText, translatedText: targetUnit.finalText,
+        description: demo.description!, suggestedFix: demo.suggestedFix, resolved: false,
       });
     }
   }
 
-  // Persist issues
   for (const issue of issues) {
     try {
       const db = await getDb();
       if (db) {
         await db.insert(qaIssues).values({
-          id: issue.issueId!,
-          jobId,
-          unitId: issue.unitId,
-          regionId: issue.regionId,
-          pageNumber: issue.pageNumber,
-          severity: issue.severity!,
-          type: issue.type!,
-          sourceText: issue.sourceText,
-          translatedText: issue.translatedText,
-          description: issue.description,
-          suggestedFix: issue.suggestedFix,
-          resolved: 0,
+          id: issue.issueId!, jobId,
+          unitId: issue.unitId, regionId: issue.regionId, pageNumber: issue.pageNumber,
+          severity: issue.severity!, type: issue.type!,
+          sourceText: issue.sourceText, translatedText: issue.translatedText,
+          description: issue.description, suggestedFix: issue.suggestedFix, resolved: 0,
         });
       }
     } catch { /* non-fatal */ }
@@ -946,16 +1178,13 @@ Return ONLY JSON array: [{"regionId":"...","severity":"critical|high|medium|low"
   try {
     const db = await getDb();
     if (db) {
-      await db.update(transcreationJobs)
-        .set({ qaIssueCount: issues.length })
-        .where(eq(transcreationJobs.id, jobId));
+      await db.update(transcreationJobs).set({ qaIssueCount: issues.length }).where(eq(transcreationJobs.id, jobId));
     }
   } catch { /* non-fatal */ }
 
   const criticalCount = issues.filter(i => i.severity === "critical" || i.severity === "high").length;
-  const needsHumanReview = criticalCount > 0;
 
-  if (needsHumanReview) {
+  if (criticalCount > 0) {
     await updateJobStatus(jobId, "AWAITING_HUMAN", { requiresHumanReview: 1 });
     await a2uiCreateSurface(jobId, "human_review", "Human Review Required", [
       { type: "header", text: "QA Agent flagged issues requiring human review" },
@@ -985,7 +1214,9 @@ Return ONLY JSON array: [{"regionId":"...","severity":"critical|high|medium|low"
   return issues;
 }
 
-// ── Agent 6: Renderer Agent ───────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// AGENT 6: RENDERER AGENT
+// ─────────────────────────────────────────────────────────────────────────────
 async function runRendererAgent(
   jobId: string, traceId: string, docMap: DocumentMapData,
   units: TranslationUnitData[], outputFormat: string, parentSpanId: string,
@@ -1002,7 +1233,7 @@ async function runRendererAgent(
     await aguiStep(jobId, "renderer-agent", `Rendering page ${p}/${docMap.totalPages}`);
     await mcpToolCall(jobId, "renderer-agent", "remove_source_text", { page: p });
     await mcpToolCall(jobId, "renderer-agent", "render_text_on_image", { page: p, units: units.filter(u => u.pageNumber === p).length });
-    await sleep(300);
+    await sleep(200);
     await aguiStepDone(jobId, "renderer-agent", `Rendering page ${p}/${docMap.totalPages}`);
   }
 
@@ -1018,7 +1249,6 @@ async function runRendererAgent(
     }
   } catch { /* non-fatal */ }
 
-  // Create download surface
   await a2uiCreateSurface(jobId, "download_ready", "Translation Complete", [
     { type: "header", text: "Your translated document is ready" },
     { type: "downloadButton", jobId, outputUrl, format: outputFormat },
@@ -1034,7 +1264,9 @@ async function runRendererAgent(
   return outputUrl;
 }
 
-// ── Main Orchestrator ─────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// MAIN ORCHESTRATOR
+// ─────────────────────────────────────────────────────────────────────────────
 async function runOrchestrator(
   jobId: string,
   traceId: string,
@@ -1049,23 +1281,31 @@ async function runOrchestrator(
   fileContent?: string,
   fileKey?: string,
 ) {
+  const ALL_AGENTS: TranscreationAgentId[] = [
+    "orchestrator", "layout-agent", "context-agent",
+    "translation-agent", "wordsmith-agent", "qa-agent", "renderer-agent",
+  ];
+
+  // Start the Recovery Supervisor
+  const supervisor = new RecoverySupervisor();
+  supervisor.watch(jobId, ALL_AGENTS);
+
   const rootSpan = await startSpan(jobId, traceId, "orchestrator", "transcreation_job", undefined, {
     fileName, inputFormat, targetLanguage, sourceLanguage,
   });
 
-  // Emit job started events
   await emit({
     protocol: "AG-UI", eventType: "RunStarted", jobId, agentId: "orchestrator",
     payload: { jobId, traceId, fileName, targetLanguage },
     timestamp: Date.now(),
   });
 
-  // Create progress surface
   await a2uiCreateSurface(jobId, "job_progress", "Translation Progress", [
     { type: "jobHeader", jobId, fileName, sourceLanguage, targetLanguage },
     { type: "progressBar", label: "Overall progress", value: 0, max: 100 },
-    { type: "agentMesh", agents: ["orchestrator", "layout-agent", "context-agent", "translation-agent", "wordsmith-agent", "qa-agent", "renderer-agent"] },
+    { type: "agentMesh", agents: ALL_AGENTS },
     { type: "pageGrid", pages: [] },
+    { type: "recoveryStatus", active: false, retries: 0 },
   ]);
 
   try {
@@ -1128,10 +1368,8 @@ async function runOrchestrator(
     // ── Complete ────────────────────────────────────────────────────────────
     await updateJobStatus(jobId, "COMPLETED", { completedAt: new Date() } as any);
     await endSpan(jobId, rootSpan, "orchestrator", "ok", {
-      totalPages: docMap.totalPages,
-      totalRegions: docMap.totalRegions,
-      qaIssues: qaIssueList.length,
-      outputUrl,
+      totalPages: docMap.totalPages, totalRegions: docMap.totalRegions,
+      qaIssues: qaIssueList.length, outputUrl,
     });
     await emit({
       protocol: "AG-UI", eventType: "RunFinished", jobId, agentId: "orchestrator",
@@ -1153,10 +1391,14 @@ async function runOrchestrator(
       timestamp: Date.now(),
     });
     await otelLog(jobId, "orchestrator", rootSpan.spanId, "error", `Job ${finalStatus}: ${message}`);
+  } finally {
+    supervisor.stop(jobId);
   }
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// PUBLIC API
+// ─────────────────────────────────────────────────────────────────────────────
 export async function startTranscreationJob(params: {
   jobId: string;
   traceId: string;
@@ -1168,10 +1410,10 @@ export async function startTranscreationJob(params: {
   style?: string;
   audience?: string;
   domain?: string;
-  fileKey?: string;    // S3 key for uploaded file
-  fileContent?: string; // legacy text fallback
+  fileKey?: string;
+  fileContent?: string;
 }) {
-  // Fire and forget — use a short delay so the SSE client can connect first
+  // 1.5 s grace period so the SSE client can connect before events start firing
   setTimeout(() => {
     runOrchestrator(
       params.jobId, params.traceId, params.fileName, params.inputFormat,
@@ -1179,5 +1421,5 @@ export async function startTranscreationJob(params: {
       params.tone, params.style, params.audience, params.domain,
       params.fileContent, params.fileKey,
     ).catch(console.error);
-  }, 1500); // 1.5s grace period for SSE client to connect
+  }, 1500);
 }

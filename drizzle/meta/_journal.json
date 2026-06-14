@@ -29,6 +29,13 @@
       "when": 1781409628497,
       "tag": "0003_rare_swordsman",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1781413639927,
+      "tag": "0004_public_bromley",
+      "breakpoints": true
     }
   ]
 }

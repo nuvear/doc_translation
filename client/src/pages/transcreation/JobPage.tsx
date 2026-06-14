@@ -9,12 +9,13 @@ import { toast } from "sonner";
 import {
   Cpu, Layers, Eye, Globe, Sparkles, Activity, Download,
   Zap, X, ChevronRight, AlertTriangle, CheckCircle2,
-  Clock, Wifi, WifiOff, FileText, BarChart3
+  Clock, Wifi, WifiOff, FileText, BarChart3, ShieldAlert
 } from "lucide-react";
 import type { TranscreationAgentId } from "../../../../shared/transcreationTypes";
 import TranscreationEventTimeline from "@/components/transcreation/TranscreationEventTimeline";
 import TranscreationA2UIPanel from "@/components/transcreation/TranscreationA2UIPanel";
 import JobProgressPanel from "@/components/transcreation/JobProgressPanel";
+import { RecoveryBanner, RecoveryHistoryPanel } from "@/components/transcreation/RecoveryBanner";
 import type { TimelineEvent } from "@/components/transcreation/TranscreationEventTimeline";
 import type { A2UISurface as A2UISurfaceType } from "@/components/transcreation/TranscreationA2UIPanel";
 
@@ -53,7 +54,14 @@ const STATUS_LABELS: Record<string, string> = {
   "idle": "Initialising",
 };
 
-function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: ReturnType<typeof useJobState>["state"]["agents"][TranscreationAgentId] }) {
+interface AgentCardProps {
+  agentId: TranscreationAgentId;
+  state: ReturnType<typeof useJobState>["state"]["agents"][TranscreationAgentId];
+  banner?: { action: string; attempt: number; reason: string };
+  isStalled: boolean;
+}
+
+function AgentCard({ agentId, state, banner, isStalled }: AgentCardProps) {
   const meta = AGENT_META[agentId];
   const Icon = meta.icon;
   const isWorking = state.status === "working";
@@ -62,6 +70,7 @@ function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: R
 
   return (
     <div className={`relative rounded-xl border p-4 transition-all duration-300 ${
+      isStalled ? "border-amber-500/40 bg-amber-500/5" :
       isWorking ? `border-white/20 bg-white/5 ${meta.ringColor} ring-1` :
       isCompleted ? "border-white/10 bg-white/3" :
       isFailed ? "border-red-500/30 bg-red-500/5" :
@@ -69,7 +78,9 @@ function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: R
     }`}>
       {/* Heartbeat dot */}
       <div className="absolute top-3 right-3">
-        {isWorking ? (
+        {isStalled ? (
+          <AlertTriangle className="w-3 h-3 text-amber-400 animate-pulse" />
+        ) : isWorking ? (
           <span className="relative flex h-2 w-2">
             <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${meta.color.replace("text-", "bg-")}`} />
             <span className={`relative inline-flex rounded-full h-2 w-2 ${meta.color.replace("text-", "bg-")}`} />
@@ -99,6 +110,7 @@ function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: R
           className={`h-full rounded-full transition-all duration-500 ${
             isCompleted ? "bg-emerald-500" :
             isFailed ? "bg-red-500" :
+            isStalled ? "bg-amber-500 animate-pulse" :
             isWorking ? `${meta.color.replace("text-", "bg-")} animate-pulse` :
             "bg-white/10"
           }`}
@@ -106,7 +118,7 @@ function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: R
         />
       </div>
 
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between mb-2">
         <p className="text-[10px] text-slate-500 truncate max-w-[120px]">
           {state.currentStep || (isWorking ? "Processing…" : state.status)}
         </p>
@@ -114,6 +126,9 @@ function AgentCard({ agentId, state }: { agentId: TranscreationAgentId; state: R
           <span className="text-[10px] text-slate-600 font-mono">{state.tokenCount}t</span>
         )}
       </div>
+
+      {/* Recovery banner */}
+      <RecoveryBanner agentId={agentId} banner={banner} isStalled={isStalled} />
     </div>
   );
 }
@@ -205,7 +220,7 @@ export default function JobPage() {
   const [, navigate] = useLocation();
   const { state, handleEvent, reset } = useJobState(jobId);
   const [connected, setConnected] = useState(false);
-  const [activeTab, setActiveTab] = useState<"agents" | "events" | "surfaces">("agents");
+  const [activeTab, setActiveTab] = useState<"agents" | "events" | "surfaces" | "recovery">("agents");
 
   const cancelMutation = trpc.transcreation.cancelJob.useMutation({
     onSuccess: () => toast.success("Job cancelled"),
@@ -253,6 +268,9 @@ export default function JobPage() {
   const isTerminal = ["COMPLETED", "FAILED", "CANCELLED"].includes(state.status);
   const statusLabel = STATUS_LABELS[state.status] ?? state.status;
 
+  // Recovery tab badge count
+  const recoveryCount = state.recoveryHistory.length + state.stalledAgents.size;
+
   return (
     <div className="min-h-screen bg-[#0a0b0f] text-white flex flex-col">
       {/* Header */}
@@ -272,6 +290,13 @@ export default function JobPage() {
           {state.activeProtocol && (
             <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border animate-pulse ${PROTOCOL_COLORS[state.activeProtocol]}`}>
               {state.activeProtocol} active
+            </span>
+          )}
+          {/* Stalled indicator in header */}
+          {state.stalledAgents.size > 0 && (
+            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded border bg-amber-500/20 text-amber-300 border-amber-500/30 animate-pulse flex items-center gap-1">
+              <AlertTriangle className="w-3 h-3" />
+              {state.stalledAgents.size} stalled
             </span>
           )}
           {/* Connection indicator */}
@@ -345,11 +370,11 @@ export default function JobPage() {
         <div className="w-80 border-r border-white/5 flex flex-col shrink-0">
           {/* Tab nav */}
           <div className="flex border-b border-white/5">
-            {(["agents", "events", "surfaces"] as const).map((tab) => (
+            {(["agents", "events", "surfaces", "recovery"] as const).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
-                className={`flex-1 py-2.5 text-xs font-medium transition-colors capitalize ${
+                className={`flex-1 py-2.5 text-[10px] font-medium transition-colors capitalize relative ${
                   activeTab === tab
                     ? "text-white border-b-2 border-violet-500"
                     : "text-slate-500 hover:text-slate-300"
@@ -357,6 +382,18 @@ export default function JobPage() {
               >
                 {tab === "events" ? `Events (${state.events.length})` :
                  tab === "surfaces" ? `A2UI (${state.surfaces.length})` :
+                 tab === "recovery" ? (
+                  <span className="flex items-center justify-center gap-1">
+                    <ShieldAlert className="w-3 h-3" />
+                    {recoveryCount > 0 && (
+                      <span className={`text-[9px] font-bold px-1 rounded-full ${
+                        state.stalledAgents.size > 0 ? "bg-amber-500/30 text-amber-300" : "bg-slate-600/50 text-slate-400"
+                      }`}>
+                        {recoveryCount}
+                      </span>
+                    )}
+                  </span>
+                 ) :
                  "Agents"}
               </button>
             ))}
@@ -367,7 +404,13 @@ export default function JobPage() {
             {activeTab === "agents" && (
               <div className="p-3 space-y-2">
                 {(Object.keys(AGENT_META) as TranscreationAgentId[]).map((agentId) => (
-                  <AgentCard key={agentId} agentId={agentId} state={state.agents[agentId]} />
+                  <AgentCard
+                    key={agentId}
+                    agentId={agentId}
+                    state={state.agents[agentId]}
+                    banner={state.recoveryBanners[agentId]}
+                    isStalled={state.stalledAgents.has(agentId)}
+                  />
                 ))}
               </div>
             )}
@@ -403,6 +446,56 @@ export default function JobPage() {
                 />
               </div>
             )}
+            {activeTab === "recovery" && (
+              <div className="p-3">
+                <div className="flex items-center gap-2 mb-3">
+                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="text-xs font-semibold text-white">Self-Healing Log</span>
+                  {state.metrics.retryCount > 0 && (
+                    <Badge className="text-[9px] bg-orange-500/20 text-orange-300 border-orange-500/30 ml-auto">
+                      {state.metrics.retryCount} retries
+                    </Badge>
+                  )}
+                </div>
+                {/* Active stall warnings */}
+                {state.stalledAgents.size > 0 && (
+                  <div className="mb-3 space-y-1.5">
+                    <p className="text-[10px] text-slate-500 uppercase tracking-wider mb-1">Active Stalls</p>
+                    {Array.from(state.stalledAgents).map((agentId) => (
+                      <RecoveryBanner
+                        key={agentId}
+                        agentId={agentId}
+                        isStalled={true}
+                        heartbeatAge={state.agentHeartbeats[agentId]
+                          ? Date.now() - state.agentHeartbeats[agentId]!.timestampMs
+                          : undefined}
+                      />
+                    ))}
+                  </div>
+                )}
+                {/* Active recovery banners */}
+                {Object.keys(state.recoveryBanners).length > 0 && (
+                  <div className="mb-3 space-y-1.5">
+                    <p className="text-[10px] text-slate-500 uppercase tracking-wider mb-1">Active Recovery</p>
+                    {(Object.keys(state.recoveryBanners) as TranscreationAgentId[]).map((agentId) => (
+                      <RecoveryBanner
+                        key={agentId}
+                        agentId={agentId}
+                        banner={state.recoveryBanners[agentId]}
+                        isStalled={false}
+                      />
+                    ))}
+                  </div>
+                )}
+                {/* Recovery history */}
+                <div>
+                  {state.recoveryHistory.length > 0 && (
+                    <p className="text-[10px] text-slate-500 uppercase tracking-wider mb-2">History</p>
+                  )}
+                  <RecoveryHistoryPanel history={state.recoveryHistory} />
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -424,15 +517,35 @@ export default function JobPage() {
                 const meta = AGENT_META[agentId];
                 const Icon = meta.icon;
                 const agentState = state.agents[agentId];
+                const isStalled = state.stalledAgents.has(agentId);
+                const hasRecovery = !!state.recoveryBanners[agentId];
                 return (
                   <div key={agentId} className="flex items-center gap-1 shrink-0">
-                    <div className={`flex flex-col items-center gap-1 px-3 py-2 rounded-lg transition-all duration-300 ${
+                    <div className={`relative flex flex-col items-center gap-1 px-3 py-2 rounded-lg transition-all duration-300 ${
+                      isStalled ? "bg-amber-500/10 ring-1 ring-amber-500/40" :
+                      hasRecovery ? "bg-orange-500/10 ring-1 ring-orange-500/40" :
                       agentState.status === "working" ? "bg-white/10 ring-1 " + meta.ringColor :
                       agentState.status === "completed" ? "bg-white/5" :
                       agentState.status === "failed" ? "bg-red-500/10" :
                       "bg-white/2"
                     }`}>
+                      {/* Stalled pulse overlay */}
+                      {isStalled && (
+                        <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-500" />
+                        </span>
+                      )}
+                      {/* Recovery indicator */}
+                      {hasRecovery && !isStalled && (
+                        <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75" />
+                          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-orange-500" />
+                        </span>
+                      )}
                       <Icon className={`w-4 h-4 ${
+                        isStalled ? "text-amber-400" :
+                        hasRecovery ? "text-orange-400" :
                         agentState.status === "working" ? meta.color :
                         agentState.status === "completed" ? "text-emerald-400" :
                         agentState.status === "failed" ? "text-red-400" :
@@ -571,6 +684,7 @@ export default function JobPage() {
               <p className="text-sm text-slate-400 mb-4">
                 All {state.metrics.pageCount || ""} pages have been translated and verified.
                 {state.qaIssues.length > 0 && ` ${state.qaIssues.length} QA issues flagged for review.`}
+                {state.recoveryHistory.length > 0 && ` ${state.recoveryHistory.length} self-healing event(s) occurred.`}
               </p>
               <Button
                 className="bg-emerald-600 hover:bg-emerald-500 text-white"
