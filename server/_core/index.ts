@@ -6,6 +6,8 @@ import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerOAuthRoutes } from "./oauth";
 import { registerStorageProxy } from "./storageProxy";
 import { appRouter } from "../routers";
+import { sseManager } from "../agentEngine";
+import { nanoid } from "nanoid";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 
@@ -36,6 +38,27 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
   registerStorageProxy(app);
   registerOAuthRoutes(app);
+
+  // SSE endpoint for AG-UI event streaming
+  app.get("/api/sse/stream", (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.flushHeaders();
+
+    const clientId = nanoid();
+    const runId = typeof req.query.runId === "string" ? req.query.runId : undefined;
+    sseManager.addClient(clientId, res, runId);
+
+    // Send initial connection event
+    res.write(`data: ${JSON.stringify({ protocol: "AG-UI", eventType: "Connected", clientId, timestamp: Date.now() })}\n\n`);
+
+    req.on("close", () => {
+      sseManager.removeClient(clientId);
+    });
+  });
+
   // tRPC API
   app.use(
     "/api/trpc",
