@@ -1,74 +1,73 @@
 /**
- * Real PDF Renderer
+ * pdfRenderer.ts — Format-Preserving PDF Translation Renderer
  *
- * Reads the original uploaded PDF from S3, overlays translated text from the
- * translation_units table onto each page using pdf-lib, and uploads the result
- * back to S3. Returns the storage key and URL of the rendered output.
+ * Delegates the actual rendering to render_pdf.py (PyMuPDF-based) via subprocess.
+ * PyMuPDF provides:
+ *  - Accurate background color sampling at each text block's position
+ *  - Proper font embedding (Noto Sans for French, Noto Sans CJK for Japanese)
+ *  - In-place text replacement preserving all visual properties
  *
- * Strategy:
- *  1. Fetch the source PDF bytes via the Forge presign/get endpoint.
- *  2. Load with pdf-lib and register fontkit for Unicode support.
- *  3. For each page, draw a white rectangle over each translated region's bbox,
- *     then draw the translated text in the same position using the Helvetica
- *     built-in font (pdf-lib ships it; no external font file needed).
- *  4. Upload the modified PDF bytes to S3 and return the key/url.
+ * Flow:
+ *  1. Fetch source PDF bytes from S3.
+ *  2. Load translation units from DB.
+ *  3. Write source PDF + translations JSON to temp files.
+ *  4. Call render_pdf.py to produce the output PDF.
+ *  5. Upload output PDF to S3 and store the key in the DB.
+ *
+ * Known limitation:
+ *  Pages where all content is embedded as raster images (e.g. a cover page
+ *  that is a single full-page JPEG) contain zero selectable text blocks and
+ *  therefore cannot be translated by this overlay approach.  Those pages are
+ *  passed through unchanged in the output PDF.
  */
 
-import { PDFDocument, StandardFonts, rgb, PDFFont } from "pdf-lib";
-import fontkit from "@pdf-lib/fontkit";
+import { execFile } from "child_process";
+import * as path from "path";
+import * as fs from "fs";
+import * as os from "os";
+import { nanoid } from "nanoid";
 import { storagePut, storageGetSignedUrl } from "./storage";
 import { getDb } from "./db";
-import { translationUnits } from "../drizzle/schema";
+import { translationUnits, transcreationJobs } from "../drizzle/schema";
 import { eq } from "drizzle-orm";
 
-interface BBox {
-  x?: number;
-  y?: number;
-  width?: number;
-  height?: number;
-  // Alternative: [x1, y1, x2, y2]
-  0?: number;
-  1?: number;
-  2?: number;
-  3?: number;
+// ─── Python subprocess ────────────────────────────────────────────────────────
+
+const SCRIPT_DIR = path.join(process.cwd(), "server");
+const RENDER_SCRIPT = path.join(SCRIPT_DIR, "render_pdf.py");
+
+function runPython(scriptPath: string, args: string[]): Promise<{ stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "python3",
+      [scriptPath, ...args],
+      { maxBuffer: 100 * 1024 * 1024, timeout: 180_000 },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(`render_pdf.py failed: ${err.message}\nstderr: ${stderr}`));
+          return;
+        }
+        resolve({ stderr });
+      },
+    );
+  });
 }
 
-interface StyleInfo {
-  fontSize?: number;
-  fontWeight?: string;
-  alignment?: string;
-}
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
-/** Fetch raw bytes from a presigned S3 URL */
-async function fetchFileBytes(key: string): Promise<Uint8Array> {
+/** Fetch raw bytes from S3 via presigned URL */
+async function fetchFileBytes(key: string): Promise<Buffer> {
   const signedUrl = await storageGetSignedUrl(key);
   const resp = await fetch(signedUrl);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch source file (${resp.status}): ${key}`);
-  }
-  const buf = await resp.arrayBuffer();
-  return new Uint8Array(buf);
+  if (!resp.ok) throw new Error(`Failed to fetch source file (${resp.status}): ${key}`);
+  return Buffer.from(await resp.arrayBuffer());
 }
 
-/** Wrap text into lines that fit within maxWidth characters (rough estimate) */
-function wrapText(text: string, maxCharsPerLine: number): string[] {
-  const words = text.split(" ");
-  const lines: string[] = [];
-  let current = "";
-  for (const word of words) {
-    if ((current + " " + word).trim().length <= maxCharsPerLine) {
-      current = (current + " " + word).trim();
-    } else {
-      if (current) lines.push(current);
-      current = word;
-    }
-  }
-  if (current) lines.push(current);
-  return lines.length > 0 ? lines : [text];
-}
+// ─── Main renderer ────────────────────────────────────────────────────────────
 
 /**
  * Render translated PDF for a given job.
+ * Preserves original colors, typography, and layout via PyMuPDF.
  * Returns { key, url } of the uploaded output file.
  */
 export async function renderTranslatedPdf(
@@ -88,110 +87,100 @@ export async function renderTranslatedPdf(
     throw new Error(`No translation units found for job ${jobId}`);
   }
 
+  // Get target language
+  const jobRows = await db
+    .select({ targetLanguage: transcreationJobs.targetLanguage })
+    .from(transcreationJobs)
+    .where(eq(transcreationJobs.id, jobId));
+  const targetLanguage = jobRows[0]?.targetLanguage ?? "French";
+
   // 2. Fetch source PDF bytes
   const sourceBytes = await fetchFileBytes(sourceFileKey);
 
-  // 3. Load PDF with pdf-lib
-  const pdfDoc = await PDFDocument.load(sourceBytes, { ignoreEncryption: true });
-  pdfDoc.registerFontkit(fontkit);
+  // 3. Build translations JSON for the Python renderer
+  const translations = units
+    .map((unit) => {
+      const translatedText =
+        unit.finalText ??
+        unit.wordsmitheRevision ??
+        unit.firstTranslation ??
+        unit.sourceText;
 
-  const pages = pdfDoc.getPages();
+      if (!translatedText || translatedText.startsWith("[Translation pending")) return null;
 
-  // Embed fonts (bold + regular Helvetica)
-  const regularFont: PDFFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const boldFont: PDFFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      const bboxArr = Array.isArray(unit.bbox) && unit.bbox.length === 4
+        ? (unit.bbox as number[])
+        : null;
+      if (!bboxArr) return null;
 
-  // 4. For each translation unit, overlay translated text
-  for (const unit of units) {
-    const pageIndex = (unit.pageNumber ?? 1) - 1;
-    if (pageIndex < 0 || pageIndex >= pages.length) continue;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const style = (unit.style ?? {}) as Record<string, any>;
 
-    const page = pages[pageIndex];
-    const { height: pageHeight } = page.getSize();
+      return {
+        pageNumber: unit.pageNumber ?? 1,
+        regionId: unit.regionId,
+        sourceText: unit.sourceText,
+        translatedText,
+        bbox: bboxArr,
+        fontSize: style.fontSize ?? 11,
+        fontName: style.fontFamily ?? "Helvetica",
+        bold: style.fontWeight === "bold",
+        italic: false,
+        color: style.color ?? "#000000",
+        alignment: style.alignment ?? "left",
+      };
+    })
+    .filter(Boolean);
 
-    // Parse bbox — stored as [x1, y1, x2, y2] in PDF points (origin top-left)
-    let bboxArr: number[] | null = null;
-    if (Array.isArray(unit.bbox) && unit.bbox.length === 4) {
-      bboxArr = unit.bbox as number[];
-    } else if (unit.bbox && typeof unit.bbox === "object") {
-      const b = unit.bbox as Record<string, number>;
-      if ("x" in b && "y" in b && "width" in b && "height" in b) {
-        bboxArr = [b.x, b.y, b.x + b.width, b.y + b.height];
-      }
-    }
-
-    if (!bboxArr) continue;
-
-    const [x1, y1Top, x2, y2Top] = bboxArr;
-    const rectWidth = x2 - x1;
-    const rectHeight = y2Top - y1Top;
-
-    if (rectWidth <= 0 || rectHeight <= 0) continue;
-
-    // Convert from top-left origin (PDF coordinates) to bottom-left origin (pdf-lib)
-    const pdfY = pageHeight - y2Top; // bottom of the rectangle in pdf-lib coords
-
-    // Parse style
-    const style = (unit.style ?? {}) as StyleInfo;
-    const fontSize = Math.min(Math.max(style.fontSize ?? 11, 7), 20);
-    const isBold = style.fontWeight === "bold";
-    const font = isBold ? boldFont : regularFont;
-
-    const translatedText = unit.finalText ?? unit.firstTranslation ?? unit.sourceText;
-    if (!translatedText) continue;
-
-    // Draw white cover rectangle over the original text region
-    page.drawRectangle({
-      x: x1,
-      y: pdfY,
-      width: rectWidth,
-      height: rectHeight,
-      color: rgb(1, 1, 1),
-      opacity: 1,
-    });
-
-    // Estimate chars per line based on bbox width and font size
-    const charWidth = fontSize * 0.55;
-    const maxChars = Math.max(Math.floor(rectWidth / charWidth), 10);
-    const lines = wrapText(translatedText, maxChars);
-
-    const lineHeight = fontSize * 1.3;
-    const totalTextHeight = lines.length * lineHeight;
-
-    // Start drawing from top of the rectangle, with a small top padding
-    let textY = pdfY + rectHeight - fontSize - 2;
-
-    for (const line of lines) {
-      if (textY < pdfY) break; // Don't overflow below the box
-
-      let textX = x1 + 2;
-      if (style.alignment === "center") {
-        const lineWidth = font.widthOfTextAtSize(line, fontSize);
-        textX = x1 + (rectWidth - lineWidth) / 2;
-      } else if (style.alignment === "right") {
-        const lineWidth = font.widthOfTextAtSize(line, fontSize);
-        textX = x1 + rectWidth - lineWidth - 2;
-      }
-
-      page.drawText(line, {
-        x: Math.max(textX, x1),
-        y: textY,
-        size: fontSize,
-        font,
-        color: rgb(0, 0, 0),
-        maxWidth: rectWidth - 4,
-      });
-
-      textY -= lineHeight;
-    }
+  if (translations.length === 0) {
+    throw new Error(`No renderable translation units for job ${jobId}`);
   }
 
-  // 5. Serialize the modified PDF
-  const outputBytes = await pdfDoc.save();
+  // 4. Write temp files
+  const tmpDir = os.tmpdir();
+  const tmpId = nanoid(8);
+  const tmpSourcePdf = path.join(tmpDir, `source_${tmpId}.pdf`);
+  const tmpTranslationsJson = path.join(tmpDir, `translations_${tmpId}.json`);
+  const tmpOutputPdf = path.join(tmpDir, `output_${tmpId}.pdf`);
 
-  // 6. Upload to S3
-  const outputKey = `rendered/${jobId}/output.pdf`;
-  const { key, url } = await storagePut(outputKey, Buffer.from(outputBytes), "application/pdf");
+  try {
+    fs.writeFileSync(tmpSourcePdf, sourceBytes);
+    fs.writeFileSync(tmpTranslationsJson, JSON.stringify(translations, null, 2), "utf-8");
 
-  return { key, url };
+    // 5. Run Python renderer
+    const { stderr: renderLog } = await runPython(RENDER_SCRIPT, [
+      tmpSourcePdf,
+      tmpTranslationsJson,
+      tmpOutputPdf,
+      targetLanguage,
+    ]);
+
+    // Log renderer diagnostics (skipped units, etc.)
+    if (renderLog) {
+      for (const line of renderLog.split("\n").filter(Boolean)) {
+        console.log(`[render_pdf.py] ${line}`);
+      }
+    }
+
+    if (!fs.existsSync(tmpOutputPdf)) {
+      throw new Error("render_pdf.py did not produce output file");
+    }
+
+    const outputStats = fs.statSync(tmpOutputPdf);
+    if (outputStats.size < 1024) {
+      throw new Error(`render_pdf.py produced suspiciously small output (${outputStats.size} bytes)`);
+    }
+
+    // 6. Upload output PDF to S3
+    const outputBytes = fs.readFileSync(tmpOutputPdf);
+    const outputKey = `rendered/${jobId}/output.pdf`;
+    const { key, url } = await storagePut(outputKey, outputBytes, "application/pdf");
+
+    return { key, url };
+  } finally {
+    // Clean up temp files
+    for (const f of [tmpSourcePdf, tmpTranslationsJson, tmpOutputPdf]) {
+      try { fs.unlinkSync(f); } catch { /* ignore */ }
+    }
+  }
 }

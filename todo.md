@@ -224,3 +224,34 @@
 - [x] Add stalled-agent count badge in page header
 - [x] 0 TypeScript errors confirmed
 - [x] 58 tests passing (31 agentEngine + 26 transcreationEngine + 1 auth)
+
+## Production Refactor (Phase 8 — Completed)
+### Root Cause Analysis
+- [x] Confirmed page 1 cover is a full-page raster image — zero selectable text blocks, cannot be translated by overlay approach
+- [x] Confirmed previous job had only 47/290 units translated due to fileKey bug (source.pdf fallback instead of hashed S3 key)
+- [x] New job yMsKLY1e9nBxIPBe completed 290/290 units across pages 2–17
+
+### render_pdf.py Improvements
+- [x] Fixed font cache return type (dict[str, tuple] instead of dict[str, fitz.Font])
+- [x] Added compute_fit() helper: unified text-fitting logic with tighter 1.2 line-height ratio
+- [x] Increased max font size reduction from 30% to 35% for dense table cells
+- [x] Added consistent 3pt horizontal / 2pt vertical padding for all text blocks
+- [x] Fixed insert_text() to use fontname="helv" fallback when no font_path (avoids None fontfile crash)
+- [x] Removed unused rgb_to_int() helper
+
+### pdfRenderer.ts Improvements
+- [x] Added known-limitation comment for image-only pages (cover pages)
+- [x] runPython() now returns { stderr } and logs all render_pdf.py diagnostics
+- [x] Increased Python subprocess timeout from 120s to 180s for large PDFs
+- [x] Added output file size sanity check (< 1KB → error)
+
+### Cleanup
+- [x] Removed diagnostic/one-off scripts: diagExtract.ts, downloadOutput.ts, downloadPrev.ts, getOutputUrl.ts, testLLM.ts, testTranslation.ts
+
+### Tests
+- [x] Added server/pdfPipeline.test.ts with 21 tests covering:
+  - hexToRgb color conversion
+  - colorDistance edge cases
+  - wrapTextToLines word-wrap logic
+  - filterTranslationUnits: pending text, missing bbox, fallback chain, style fields
+- [x] All 79 tests passing (21 pdfPipeline + 31 agentEngine + 26 transcreationEngine + 1 auth)

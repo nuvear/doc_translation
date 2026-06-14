@@ -49,6 +49,8 @@ export interface DocumentRegion {
   maxLines: number;
   readingOrder: number;
   ocrConfidence?: number;
+  /** Raw text item IDs from pdfjs extraction — used by in-place renderer */
+  rawItemIds?: string[];
 }
 
 export interface DocumentPage {

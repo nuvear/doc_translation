@@ -225,8 +225,11 @@ export const appRouter = router({
         if (!job.outputFileKey) throw new Error("No output file available for this job");
         const { storageGetSignedUrl } = await import("./storage");
         const url = await storageGetSignedUrl(job.outputFileKey);
+        // storageGetSignedUrl returns an absolute CloudFront URL
+        // The frontend should use it directly, not prepend the origin
         return {
           url,
+          isAbsolute: url.startsWith("http"),
           filename: `transcreation_${input.jobId}_${job.targetLanguage}.${job.outputFormat.toLowerCase()}`,
           outputFormat: job.outputFormat,
         };
