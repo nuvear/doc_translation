@@ -214,6 +214,23 @@ export const appRouter = router({
     getSseClientCount: publicProcedure.query(() => ({
       count: transcreationSSEManager.getClientCount(),
     })),
+
+    // Get a signed download URL for the completed job's output file
+    getDownloadUrl: publicProcedure
+      .input(z.object({ jobId: z.string() }))
+      .query(async ({ input }) => {
+        const job = await getJob(input.jobId);
+        if (!job) throw new Error("Job not found");
+        if (job.status !== "COMPLETED") throw new Error("Job is not completed yet");
+        if (!job.outputFileKey) throw new Error("No output file available for this job");
+        const { storageGetSignedUrl } = await import("./storage");
+        const url = await storageGetSignedUrl(job.outputFileKey);
+        return {
+          url,
+          filename: `transcreation_${input.jobId}_${job.targetLanguage}.${job.outputFormat.toLowerCase()}`,
+          outputFormat: job.outputFormat,
+        };
+      }),
   }),
 });
 

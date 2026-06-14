@@ -133,6 +133,30 @@ export default function ReviewPage() {
     { enabled: !!jobId }
   );
 
+  const { data: downloadInfo, isLoading: downloadLoading } = trpc.transcreation.getDownloadUrl.useQuery(
+    { jobId: jobId! },
+    { enabled: !!jobId && job?.status === "COMPLETED", staleTime: 5 * 60 * 1000 }
+  );
+
+  const handleDownload = () => {
+    if (!downloadInfo?.url) {
+      toast.error("Download URL not available yet. Please wait for the job to complete.");
+      return;
+    }
+    // Build the full URL if it's a relative path
+    const fullUrl = downloadInfo.url.startsWith("http")
+      ? downloadInfo.url
+      : `${window.location.origin}${downloadInfo.url}`;
+    const a = document.createElement("a");
+    a.href = fullUrl;
+    a.download = downloadInfo.filename;
+    a.target = "_blank";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    toast.success("Download started");
+  };
+
   const updateUnitMutation = trpc.transcreation.updateTranslationUnit.useMutation({
     onSuccess: () => { toast.success("Translation updated"); refetchUnits(); },
     onError: (e) => toast.error("Failed to save: " + e.message),
@@ -180,13 +204,12 @@ export default function ReviewPage() {
           )}
           <Button
             size="sm"
-            className="text-xs bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-white"
-            onClick={() => {
-              toast.success("Download initiated — artifact ready");
-            }}
+            className="text-xs bg-gradient-to-r from-violet-600 to-cyan-600 hover:from-violet-500 hover:to-cyan-500 text-white disabled:opacity-50"
+            onClick={handleDownload}
+            disabled={downloadLoading || !downloadInfo?.url}
           >
             <Download className="w-3 h-3 mr-1" />
-            Download Translation
+            {downloadLoading ? "Preparing…" : "Download Translation"}
           </Button>
         </div>
       </header>
