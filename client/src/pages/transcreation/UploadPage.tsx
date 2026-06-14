@@ -90,19 +90,30 @@ export default function UploadPage() {
     setUploading(true);
 
     try {
-      // Read file as text for demo (real implementation would upload binary)
-      const text = await file.text().catch(() => `[Binary file: ${file.name}]`);
+      // Step 1: Upload file via multipart to /api/upload
+      const formData = new FormData();
+      formData.append("file", file);
+      const uploadRes = await fetch("/api/upload", { method: "POST", body: formData });
+      if (!uploadRes.ok) {
+        const err = await uploadRes.json().catch(() => ({ error: "Upload failed" }));
+        throw new Error(err.error || "Upload failed");
+      }
+      const { key: fileKey, fileName: uploadedName } = await uploadRes.json();
+
+      // Step 2: Start the transcreation job with the S3 file key
       await startJobMutation.mutateAsync({
-        fileName: file.name,
+        fileName: uploadedName || file.name,
         inputFormat: file.type || "application/pdf",
         targetLanguage: targetLang,
         sourceLanguage: sourceLang,
         tone,
         domain,
         audience,
-        fileContent: text.slice(0, 8000), // send first 8k chars for LLM processing
+        fileKey,
       });
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Upload failed";
+      toast.error(msg);
       setUploading(false);
     }
   };

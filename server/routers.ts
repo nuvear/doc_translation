@@ -103,7 +103,8 @@ export const appRouter = router({
         style: z.string().optional(),
         audience: z.string().optional(),
         domain: z.string().optional(),
-        fileContent: z.string().optional(),
+        fileKey: z.string().optional(),    // S3 key from /api/upload
+        fileContent: z.string().optional(), // legacy / text-only fallback
       }))
       .mutation(async ({ input }) => {
         const jobId = nanoid(16);
@@ -119,7 +120,7 @@ export const appRouter = router({
           style: input.style,
           audience: input.audience,
           domain: input.domain,
-          sourceFileKey: input.fileName,
+          sourceFileKey: input.fileKey || input.fileName,
           status: "UPLOADED",
         });
         await startTranscreationJob({
@@ -132,6 +133,7 @@ export const appRouter = router({
           style: input.style,
           audience: input.audience,
           domain: input.domain,
+          fileKey: input.fileKey,
           fileContent: input.fileContent,
         });
         return { jobId, traceId };

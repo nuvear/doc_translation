@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useParams, useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { useJobStream } from "@/hooks/useJobStream";
@@ -215,12 +215,36 @@ export default function JobPage() {
     onSuccess: () => toast.success("Decision submitted"),
   });
 
+  // Hydrate state from persisted DB events on mount (fixes SSE race condition)
+  const { data: historicEvents } = trpc.transcreation.getJobEvents.useQuery(
+    { jobId: jobId!, limit: 500 },
+    { enabled: !!jobId, refetchInterval: false, staleTime: Infinity }
+  );
+
   useEffect(() => {
     if (jobId) {
       reset(jobId);
       setConnected(true);
     }
   }, [jobId, reset]);
+
+  // Replay persisted events into state once loaded
+  const hydratedRef = useRef(false);
+  useEffect(() => {
+    if (historicEvents && historicEvents.length > 0 && !hydratedRef.current) {
+      hydratedRef.current = true;
+      for (const ev of historicEvents) {
+        handleEvent({
+          protocol: ev.protocol as "A2A" | "AG-UI" | "A2UI" | "OTel" | "MCP",
+          eventType: ev.eventType,
+          jobId: ev.jobId,
+          agentId: ev.agentId as import("../../../../shared/transcreationTypes").TranscreationAgentId | undefined,
+          payload: ev.payload as Record<string, unknown>,
+          timestamp: ev.timestamp,
+        });
+      }
+    }
+  }, [historicEvents, handleEvent]);
 
   useJobStream(jobId ?? null, (event) => {
     handleEvent(event);

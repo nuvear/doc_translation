@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import type { Response } from "express";
 import { getDb } from "./transcreationDb";
+import { storageGetSignedUrl } from "./storage";
 import {
   transcreationJobs, documentMaps, translationUnits,
   qaIssues, jobEvents, jobSpans,
@@ -289,7 +290,7 @@ async function aguiTextStream(jobId: string, agentId: TranscreationAgentId, mess
 }
 
 // ── Simulated Document Text Extraction ───────────────────────────────────────
-function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName: string, totalPages: number): DocumentMapData {
+function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName: string, totalPages: number, fileContent?: string): DocumentMapData {
   const pages: DocumentPage[] = [];
   const regionTypes: DocumentRegion["type"][] = ["title", "heading", "body", "body", "body", "caption", "footnote"];
   const sampleTexts: Record<string, string[]> = {
@@ -319,6 +320,17 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
     table: ["製品名\t価格\t在庫\nモデルA\t¥50,000\t100\nモデルB\t¥75,000\t50"],
   };
 
+  // If real file content is available, split it into chunks for region source texts
+  const realChunks: string[] = [];
+  if (fileContent && fileContent.length > 50) {
+    const sentences = fileContent.split(/(?<=[.!?。！？])\s+/).filter(s => s.trim().length > 10);
+    for (let i = 0; i < sentences.length; i += 2) {
+      const chunk = sentences.slice(i, i + 2).join(" ").trim();
+      if (chunk.length > 10) realChunks.push(chunk.slice(0, 300));
+    }
+  }
+  let realChunkIdx = 0;
+
   let regionCounter = 0;
   for (let p = 1; p <= totalPages; p++) {
     const numRegions = 6 + Math.floor(Math.random() * 6);
@@ -326,7 +338,9 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
     for (let r = 0; r < numRegions; r++) {
       const type = r === 0 && p === 1 ? "title" : regionTypes[r % regionTypes.length];
       const texts = sampleTexts[type] || sampleTexts.body;
-      const text = texts[Math.floor(Math.random() * texts.length)];
+      // Use real text chunk for body/heading regions when available
+      const useReal = realChunks.length > 0 && (type === "body" || type === "heading") && realChunkIdx < realChunks.length;
+      const text = useReal ? realChunks[realChunkIdx++] : texts[Math.floor(Math.random() * texts.length)];
       const fontSize = type === "title" ? 22 : type === "heading" ? 16 : type === "caption" ? 10 : 12;
       const y = 60 + r * 70;
       regions.push({
@@ -361,7 +375,7 @@ function buildSimulatedDocumentMap(jobId: string, inputType: InputType, fileName
 // ── Agent 1: Layout Agent ─────────────────────────────────────────────────────
 async function runLayoutAgent(
   jobId: string, traceId: string, fileName: string,
-  inputType: InputType, fileContent?: string,
+  inputType: InputType, fileContent?: string, fileKey?: string,
 ): Promise<DocumentMapData> {
   const taskId = nanoid(12);
   const span = await startSpan(jobId, traceId, "layout-agent", "document_intake", undefined, { inputType, fileName });
@@ -386,9 +400,33 @@ async function runLayoutAgent(
 
   if (isCancelled(jobId)) throw new Error("Job cancelled");
 
+  // Fetch real file content from S3 if a fileKey was provided
+  let resolvedContent = fileContent;
+  if (!resolvedContent && fileKey) {
+    try {
+      await otelLog(jobId, "layout-agent", span.spanId, "info", `Fetching uploaded file from storage: ${fileKey}`);
+      const signedUrl = await storageGetSignedUrl(fileKey);
+      const fileResp = await fetch(signedUrl);
+      if (fileResp.ok) {
+        const buffer = await fileResp.arrayBuffer();
+        // Try to decode as UTF-8 text; binary PDFs will produce garbled output which we detect
+        const raw = Buffer.from(buffer).toString("utf-8");
+        // Extract printable ASCII/UTF-8 text — strip PDF binary noise
+        const printable = raw.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, " ")
+          .replace(/\s+/g, " ").trim();
+        if (printable.length > 100) {
+          resolvedContent = printable.slice(0, 12000);
+          await otelLog(jobId, "layout-agent", span.spanId, "info", `Extracted ${resolvedContent.length} chars from uploaded file`);
+        }
+      }
+    } catch (err) {
+      await otelLog(jobId, "layout-agent", span.spanId, "info", `File fetch failed (non-fatal): ${String(err)}`);
+    }
+  }
+
   // Build document map (simulate extraction or use real text if provided)
   const totalPages = inputType === "image" ? 1 : 2 + Math.floor(Math.random() * 4);
-  const docMap = buildSimulatedDocumentMap(jobId, inputType, fileName, totalPages);
+  const docMap = buildSimulatedDocumentMap(jobId, inputType, fileName, totalPages, resolvedContent);
 
   await aguiStep(jobId, "layout-agent", `Building DocumentMap (${docMap.totalRegions} regions)`);
   await otelLog(jobId, "layout-agent", span.spanId, "info", `DocumentMap built: ${docMap.totalPages} pages, ${docMap.totalRegions} regions`);
@@ -1009,6 +1047,7 @@ async function runOrchestrator(
   audience?: string,
   domain?: string,
   fileContent?: string,
+  fileKey?: string,
 ) {
   const rootSpan = await startSpan(jobId, traceId, "orchestrator", "transcreation_job", undefined, {
     fileName, inputFormat, targetLanguage, sourceLanguage,
@@ -1053,7 +1092,7 @@ async function runOrchestrator(
     if (isCancelled(jobId)) throw new Error("Job cancelled");
 
     // ── Step 2: Layout extraction ───────────────────────────────────────────
-    const docMap = await runLayoutAgent(jobId, traceId, fileName, inputType, fileContent);
+    const docMap = await runLayoutAgent(jobId, traceId, fileName, inputType, fileContent, fileKey);
     await a2uiUpdateDataModel(jobId, "job_progress", "/progressPercent", 15);
 
     if (isCancelled(jobId)) throw new Error("Job cancelled");
@@ -1129,15 +1168,16 @@ export async function startTranscreationJob(params: {
   style?: string;
   audience?: string;
   domain?: string;
-  fileContent?: string;
+  fileKey?: string;    // S3 key for uploaded file
+  fileContent?: string; // legacy text fallback
 }) {
-  // Fire and forget
-  setImmediate(() => {
+  // Fire and forget — use a short delay so the SSE client can connect first
+  setTimeout(() => {
     runOrchestrator(
       params.jobId, params.traceId, params.fileName, params.inputFormat,
       params.targetLanguage, params.sourceLanguage,
       params.tone, params.style, params.audience, params.domain,
-      params.fileContent,
+      params.fileContent, params.fileKey,
     ).catch(console.error);
-  });
+  }, 1500); // 1.5s grace period for SSE client to connect
 }
